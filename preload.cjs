@@ -1,0 +1,42 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('electronAPI', {
+  getProducts: () => ipcRenderer.invoke('get-products'),
+  getCategories: () => ipcRenderer.invoke('get-categories'),
+  createProduct: (data) => ipcRenderer.invoke('create-product', data),
+  updateProduct: (data) => ipcRenderer.invoke('update-product', data),
+  deleteProduct: (data) => ipcRenderer.invoke('delete-product', data),
+  getCustomers: () => ipcRenderer.invoke('get-customers'),
+  getUsedCustomerNumbers: () => ipcRenderer.invoke('get-used-customer-numbers'),
+  getSales: () => ipcRenderer.invoke('get-sales'),
+  deleteSale: (data) => ipcRenderer.invoke('delete-sale', data),
+  login: (creds) => ipcRenderer.invoke('login', creds),
+  getUsers: () => ipcRenderer.invoke('get-users'),
+  createUser: (data) => ipcRenderer.invoke('create-user', data),
+  updateUserPassword: (data) => ipcRenderer.invoke('update-user-password', data),
+  deleteUser: (id) => ipcRenderer.invoke('delete-user', id),
+  createCustomer: (data) => ipcRenderer.invoke('create-customer', data),
+  deleteCustomer: (data) => ipcRenderer.invoke('delete-customer', data),
+  selectBackupFolder: () => ipcRenderer.invoke('select-backup-folder'),
+  getExtendedReports: () => ipcRenderer.invoke('get-extended-reports'),
+  addCreditTransaction: (data) => ipcRenderer.invoke('add-credit-transaction', data),
+  createSale: (data) => ipcRenderer.invoke('create-sale', data),
+  getDailyStats: () => ipcRenderer.invoke('get-daily-stats'),
+  getWeeklyStats: () => ipcRenderer.invoke('get-weekly-stats'),
+  getSuppliers: () => ipcRenderer.invoke('get-suppliers'),
+  createSupplier: (data) => ipcRenderer.invoke('create-supplier', data),
+  deleteSupplier: (data) => ipcRenderer.invoke('delete-supplier', data),
+  addPurchase: (data) => ipcRenderer.invoke('add-purchase', data),
+  printReceipt: (printerName) => ipcRenderer.invoke('print-receipt', printerName),
+  // Store Settings
+  getStoreSettings: () => ipcRenderer.invoke('get-store-settings'),
+  updateStoreSettings: (data) => ipcRenderer.invoke('update-store-settings', data),
+  
+  // Phase 2
+  getPrinters: () => ipcRenderer.invoke('get-printers'),
+  getExpenses: () => ipcRenderer.invoke('get-expenses'),
+  createExpense: (data) => ipcRenderer.invoke('create-expense', data),
+  deleteExpense: (id) => ipcRenderer.invoke('delete-expense', id),
+  getAuditLogs: () => ipcRenderer.invoke('get-audit-logs'),
+  createAuditLog: (data) => ipcRenderer.invoke('create-audit-log', data),
+});

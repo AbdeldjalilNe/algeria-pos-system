@@ -1,0 +1,85 @@
+@import "tailwindcss";
+@variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-brand-50: #f0fdf4;
+  --color-brand-100: #dcfce7;
+  --color-brand-500: #22c55e;
+  --color-brand-600: #16a34a;
+  --color-brand-700: #15803d;
+  --font-body: 'Tajawal', 'Inter', system-ui, sans-serif;
+  --font-heading: 'Tajawal', 'Inter', system-ui, sans-serif;
+  --animate-modal-backdrop: modal-backdrop-in 0.3s ease-out forwards;
+  --animate-modal-content: modal-content-in 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+@layer base {
+  body {
+    @apply text-slate-900 bg-slate-50 antialiased overflow-hidden font-body;
+  }
+  
+  /* Dark mode overrides if needed */
+  .dark body {
+    @apply text-slate-100 bg-slate-900;
+  }
+}
+
+/* Custom scrollbar for compactness */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  @apply bg-slate-300 dark:bg-slate-700 rounded-full;
+}
+::-webkit-scrollbar-thumb:hover {
+  @apply bg-slate-400 dark:bg-slate-600;
+}
+
+/* Printing logic */
+@media print {
+  @page {
+    margin: 0;
+  }
+  body {
+    background: white !important;
+    color: black !important;
+    overflow: visible !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  #root > :not(.print-only) {
+    display: none !important;
+  }
+}
+
+.print-only {
+  display: none;
+}
+
+/* Premium Modal Animations */
+@keyframes modal-backdrop-in {
+  from { opacity: 0; backdrop-filter: blur(0px); }
+  to { opacity: 1; backdrop-filter: blur(8px); }
+}
+
+@keyframes modal-content-in {
+  from { opacity: 0; transform: scale(0.95) translateY(10px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+/* Glassmorphism helpers */
+@utility glass-effect {
+  @apply bg-white/80 dark:bg-slate-800/80 backdrop-blur-md;
+}
+
+@utility glass-card {
+  @apply glass-effect border border-white/20 dark:border-slate-700/50 shadow-2xl;
+}

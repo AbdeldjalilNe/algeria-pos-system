@@ -1,0 +1,54 @@
+# Logs & Debug
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Node Dependencies
+node_modules/
+
+# Production Build & Bundler Artifacts
+dist/
+dist-ssr/
+dist-electron/
+out/
+release/
+build/*.exe
+build/*.AppImage
+build/*.dmg
+build/*.zip
+build/*.blockmap
+builder-effective-config.yaml
+builder-debug.yml
+
+# Environment & Secrets
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+
+# Databases & Prisma Generated Client
+*.db
+*.db-journal
+dev.db
+prisma/dev.db
+prisma/client/
+src/generated/prisma/
+
+# Editor & OS Files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?

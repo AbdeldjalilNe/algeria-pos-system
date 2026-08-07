@@ -1,0 +1,143 @@
+generator client {
+  provider   = "prisma-client-js"
+  output     = "./client"
+  engineType = "library"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = "file:./dev.db"
+}
+
+model Category {
+  id        Int       @id @default(autoincrement())
+  name      String
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  products  Product[]
+}
+
+model Product {
+  id           Int        @id @default(autoincrement())
+  barcode      String?    @unique
+  name         String
+  description  String?
+  costPrice    Float      @default(0)
+  sellingPrice Float      @default(0)
+  stock        Float      @default(0)
+  alertStock   Float      @default(5)
+  expiryDate   DateTime?
+  categoryId   Int?
+  createdAt    DateTime   @default(now())
+  updatedAt    DateTime   @updatedAt
+  category     Category?  @relation(fields: [categoryId], references: [id])
+  saleItems    SaleItem[]
+}
+
+model Customer {
+  id             Int          @id @default(autoincrement())
+  name           String
+  phone          String?
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
+  customerNumber Int?         @unique
+  debts          CreditDebt[]
+  sales          Sale[]
+}
+
+model CreditDebt {
+  id         Int      @id @default(autoincrement())
+  amount     Float
+  type       String
+  note       String?
+  customerId Int
+  createdAt  DateTime @default(now())
+  customer   Customer @relation(fields: [customerId], references: [id])
+}
+
+model Supplier {
+  id        Int        @id @default(autoincrement())
+  name      String
+  phone     String?
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+  purchases Purchase[]
+}
+
+model Purchase {
+  id            Int      @id @default(autoincrement())
+  totalAmount   Float
+  paidAmount    Float
+  status        String
+  invoiceNumber String?
+  supplierId    Int
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  supplier      Supplier @relation(fields: [supplierId], references: [id])
+}
+
+model User {
+  id        Int      @id @default(autoincrement())
+  username  String   @unique
+  password  String
+  role      String   @default("CASHIER")
+  createdAt DateTime @default(now())
+  sales     Sale[]
+  auditLogs AuditLog[]
+}
+
+model Sale {
+  id          Int        @id @default(autoincrement())
+  totalAmount Float
+  paidAmount  Float
+  paymentType String
+  customerId  Int?
+  userId      Int?
+  createdAt   DateTime   @default(now())
+  user        User?      @relation(fields: [userId], references: [id])
+  customer    Customer?  @relation(fields: [customerId], references: [id])
+  items       SaleItem[]
+}
+
+model SaleItem {
+  id        Int     @id @default(autoincrement())
+  quantity  Float
+  unitPrice Float
+  subtotal  Float
+  saleId    Int
+  productId Int
+  product   Product @relation(fields: [productId], references: [id])
+  sale      Sale    @relation(fields: [saleId], references: [id])
+}
+
+model StoreSettings {
+  id           Int      @id @default(1)
+  storeName    String   @default("Dz POS Pro")
+  storePhone   String   @default("")
+  storeAddress String   @default("")
+  footerNote   String   @default("شكرا لزيارتكم")
+  tva          Float    @default(19)
+  enableTva    Boolean  @default(false)
+  printerType  String   @default("80mm")
+  storeLogo    String?  
+  autoBackupPath String?
+  lastBackupDate DateTime?
+  updatedAt    DateTime @updatedAt
+}
+
+model Expense {
+  id        Int      @id @default(autoincrement())
+  title     String
+  amount    Float
+  date      DateTime @default(now())
+  createdAt DateTime @default(now())
+}
+
+model AuditLog {
+  id        Int      @id @default(autoincrement())
+  action    String
+  details   String?
+  userId    Int?
+  user      User?    @relation(fields: [userId], references: [id])
+  createdAt DateTime @default(now())
+}
