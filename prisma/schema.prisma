@@ -22,6 +22,7 @@ model Product {
   barcode      String?    @unique
   name         String
   description  String?
+  imagePath    String?
   costPrice    Float      @default(0)
   sellingPrice Float      @default(0)
   stock        Float      @default(0)
@@ -115,20 +116,21 @@ model SaleItem {
 }
 
 model StoreSettings {
-  id             Int      @id @default(1)
-  storeName      String   @default("Dz POS Pro")
-  storePhone     String   @default("")
-  storeAddress   String   @default("")
-  footerNote     String   @default("شكرا لزيارتكم")
-  tva            Float    @default(19)
-  enableTva      Boolean  @default(false)
-  printerType    String   @default("80mm")
-  receiptPrinter String   @default("")
-  barcodePrinter String   @default("")
-  storeLogo      String?  
-  autoBackupPath String?
-  lastBackupDate DateTime?
-  updatedAt      DateTime @updatedAt
+  id                    Int      @id @default(1)
+  storeName             String   @default("Dz POS Pro")
+  storePhone            String   @default("")
+  storeAddress          String   @default("")
+  footerNote            String   @default("شكرا لزيارتكم")
+  tva                   Float    @default(19)
+  enableTva             Boolean  @default(false)
+  printerType           String   @default("80mm")
+  receiptPrinter        String   @default("")
+  barcodePrinter        String   @default("")
+  storeLogo             String?  
+  autoBackupPath        String?
+  backupIntervalMinutes Int      @default(60)
+  lastBackupDate        DateTime?
+  updatedAt             DateTime @updatedAt
 }
 
 model Expense {

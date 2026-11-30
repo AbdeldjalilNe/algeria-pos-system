@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
+  // Products & Scaled Search
   getProducts: () => ipcRenderer.invoke('get-products'),
   getProductsPaginated: (params) => ipcRenderer.invoke('get-products-paginated', params),
   getProductByBarcode: (barcode) => ipcRenderer.invoke('get-product-by-barcode', barcode),
@@ -9,35 +10,59 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createProduct: (data) => ipcRenderer.invoke('create-product', data),
   updateProduct: (data) => ipcRenderer.invoke('update-product', data),
   deleteProduct: (data) => ipcRenderer.invoke('delete-product', data),
+
+  // Product Images (Offline Disk Storage)
+  selectProductImage: () => ipcRenderer.invoke('select-product-image'),
+  deleteProductImage: (filename) => ipcRenderer.invoke('delete-product-image', filename),
+
+  // Catalog Maintenance (42k Reset Controls)
+  getCatalogStats: () => ipcRenderer.invoke('get-catalog-stats'),
+  clearUnpricedCatalog: (data) => ipcRenderer.invoke('clear-unpriced-catalog', data),
+  clearAllProducts: (data) => ipcRenderer.invoke('clear-all-products', data),
+
+  // Customers & Credit
   getCustomers: () => ipcRenderer.invoke('get-customers'),
   getUsedCustomerNumbers: () => ipcRenderer.invoke('get-used-customer-numbers'),
+  createCustomer: (data) => ipcRenderer.invoke('create-customer', data),
+  deleteCustomer: (data) => ipcRenderer.invoke('delete-customer', data),
+  addCreditTransaction: (data) => ipcRenderer.invoke('add-credit-transaction', data),
+
+  // Sales & Reports
   getSales: () => ipcRenderer.invoke('get-sales'),
+  createSale: (data) => ipcRenderer.invoke('create-sale', data),
   deleteSale: (data) => ipcRenderer.invoke('delete-sale', data),
+  getDailyStats: () => ipcRenderer.invoke('get-daily-stats'),
+  getWeeklyStats: () => ipcRenderer.invoke('get-weekly-stats'),
+  getExtendedReports: () => ipcRenderer.invoke('get-extended-reports'),
+
+  // Suppliers
+  getSuppliers: () => ipcRenderer.invoke('get-suppliers'),
+  createSupplier: (data) => ipcRenderer.invoke('create-supplier', data),
+  deleteSupplier: (data) => ipcRenderer.invoke('delete-supplier', data),
+  addPurchase: (data) => ipcRenderer.invoke('add-purchase', data),
+
+  // Auth & Users
   login: (creds) => ipcRenderer.invoke('login', creds),
   getUsers: () => ipcRenderer.invoke('get-users'),
   createUser: (data) => ipcRenderer.invoke('create-user', data),
   updateUserPassword: (data) => ipcRenderer.invoke('update-user-password', data),
   deleteUser: (id) => ipcRenderer.invoke('delete-user', id),
-  createCustomer: (data) => ipcRenderer.invoke('create-customer', data),
-  deleteCustomer: (data) => ipcRenderer.invoke('delete-customer', data),
-  selectBackupFolder: () => ipcRenderer.invoke('select-backup-folder'),
-  getExtendedReports: () => ipcRenderer.invoke('get-extended-reports'),
-  addCreditTransaction: (data) => ipcRenderer.invoke('add-credit-transaction', data),
-  createSale: (data) => ipcRenderer.invoke('create-sale', data),
-  getDailyStats: () => ipcRenderer.invoke('get-daily-stats'),
-  getWeeklyStats: () => ipcRenderer.invoke('get-weekly-stats'),
-  getSuppliers: () => ipcRenderer.invoke('get-suppliers'),
-  createSupplier: (data) => ipcRenderer.invoke('create-supplier', data),
-  deleteSupplier: (data) => ipcRenderer.invoke('delete-supplier', data),
-  addPurchase: (data) => ipcRenderer.invoke('add-purchase', data),
+
+  // Dual Printers
+  getPrinters: () => ipcRenderer.invoke('get-printers'),
   printReceipt: (options) => ipcRenderer.invoke('print-receipt', options),
   printBarcode: (options) => ipcRenderer.invoke('print-barcode', options),
-  // Store Settings
+
+  // Store Settings & Backup / Restore
   getStoreSettings: () => ipcRenderer.invoke('get-store-settings'),
   updateStoreSettings: (data) => ipcRenderer.invoke('update-store-settings', data),
-  
-  // Phase 2
-  getPrinters: () => ipcRenderer.invoke('get-printers'),
+  selectBackupFolder: () => ipcRenderer.invoke('select-backup-folder'),
+  backupNow: (folder) => ipcRenderer.invoke('backup-now', folder),
+  listBackups: (folder) => ipcRenderer.invoke('list-backups', folder),
+  selectBackupFile: () => ipcRenderer.invoke('select-backup-file'),
+  restoreBackup: (data) => ipcRenderer.invoke('restore-backup', data),
+
+  // Audit Logs
   getAuditLogs: () => ipcRenderer.invoke('get-audit-logs'),
   createAuditLog: (data) => ipcRenderer.invoke('create-audit-log', data),
 });

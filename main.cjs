@@ -1,9 +1,21 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeImage } = require("electron");
+const { app, BrowserWindow, ipcMain, dialog, nativeImage, protocol } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
-const { execSync } = require("node:child_process");
 const { PrismaClient } = require("./prisma/client");
+
+// Register custom offline image protocol before app is ready
+protocol.registerSchemesAsPrivileged([
+    {
+        scheme: "pos-img",
+        privileges: {
+            standard: true,
+            secure: true,
+            supportFetchAPI: true,
+            bypassCSP: true,
+        },
+    },
+]);
 
 // --- ICON DATA ---
 const getAppIcon = () => {
@@ -41,11 +53,16 @@ if (!gotTheLock) {
 // --- APP IDENTITY FOR ICON REFRESH ---
 app.setAppUserModelId('com.algeriapos.system');
 
-// --- DATABASE RELOCATION ---
+// --- DATABASE & PRODUCT IMAGES RELOCATION ---
 const isDev = process.env.NODE_ENV === "development";
 const dbPath = isDev 
   ? path.join(__dirname, "prisma", "dev.db")
   : path.join(app.getPath("userData"), "dev.db");
+const imagesDir = isDev
+  ? path.join(__dirname, "prisma", "product-images")
+  : path.join(app.getPath("userData"), "product-images");
+
+fs.mkdirSync(imagesDir, { recursive: true });
 
 if (!isDev && !fs.existsSync(dbPath)) {
     const bundledDbPath = path.join(process.resourcesPath, "dev.db");
@@ -62,6 +79,17 @@ const prisma = new PrismaClient({
   },
 });
 
+function safeRemoveImageFile(filename) {
+    if (!filename) return;
+    try {
+        const cleanName = path.basename(String(filename));
+        const full = path.join(imagesDir, cleanName);
+        if (fs.existsSync(full)) fs.unlinkSync(full);
+    } catch (err) {
+        console.error("Failed to remove image file:", err);
+    }
+}
+
 async function runMigrations() {
     try {
         await prisma.$queryRawUnsafe(`PRAGMA journal_mode = WAL;`);
@@ -70,6 +98,9 @@ async function runMigrations() {
 
         if (!cols.includes('autoBackupPath')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN autoBackupPath TEXT`);
+        }
+        if (!cols.includes('backupIntervalMinutes')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN backupIntervalMinutes INTEGER NOT NULL DEFAULT 60`);
         }
         if (!cols.includes('lastBackupDate')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN lastBackupDate DATETIME`);
@@ -82,6 +113,12 @@ async function runMigrations() {
         }
         if (!cols.includes('barcodePrinter')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN barcodePrinter TEXT NOT NULL DEFAULT ''`);
+        }
+
+        const prodInfo = await prisma.$queryRawUnsafe(`PRAGMA table_info(Product)`);
+        const prodCols = prodInfo.map(col => col.name);
+        if (!prodCols.includes('imagePath')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN imagePath TEXT`);
         }
 
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_name_idx ON Product(name)`);
@@ -147,6 +184,7 @@ ipcMain.handle('update-store-settings', async (event, data) => {
             update: data,
             create: { ...data, id: 1 }
         });
+        await restartAutoBackupDaemon();
         return result;
     } catch (err) {
         console.error("Prisma error in update-store-settings:", err);
@@ -179,43 +217,211 @@ function createWindow() {
   }
 }
 
-function startAutoBackupDaemon() {
-    const doBackup = async () => {
+// --- WAL-SAFE ATOMIC BACKUP (ROLLING 7-DAY ROTATION) & RESTORE ENGINE ---
+const MAX_DAILY_BACKUPS = 7;
+let backupTimer = null;
+let backupInFlight = false;
+let quitBackupDone = false;
+
+function getDirectorySizeBytes(dirPath) {
+    let total = 0;
+    if (!dirPath || !fs.existsSync(dirPath)) return 0;
+    for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
+        const full = path.join(dirPath, entry.name);
         try {
-            const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
-            if (settings && settings.autoBackupPath) {
-                const fs = require('node:fs');
-                if (fs.existsSync(settings.autoBackupPath)) {
-                    const dateStr = new Date().toISOString().split('T')[0];
-                    const backupFilePath = path.join(settings.autoBackupPath, `backup_dzpos_${dateStr}.db`);
-                    
-                    // If today's backup doesn't exist, create it. 
-                    // This is 100% reliable regardless of what time they open the shop.
-                    if (!fs.existsSync(backupFilePath)) {
-                        fs.copyFileSync(dbPath, backupFilePath);
-                        await prisma.storeSettings.update({
-                            where: { id: 1 },
-                            data: { lastBackupDate: new Date() }
-                        });
-                        console.log('Automated backup completed to', backupFilePath);
-                    }
-                }
+            if (entry.isDirectory()) {
+                total += getDirectorySizeBytes(full);
+            } else if (entry.isFile()) {
+                total += fs.statSync(full).size;
             }
-        } catch (err) {
-            console.error('Auto backup failed', err);
+        } catch {
+            // ignore inaccessible files
         }
-    };
-    
-    // Check every 30 minutes to be safe
-    setInterval(doBackup, 30 * 60 * 1000);
-    // Initial check 5 seconds after startup
-    setTimeout(doBackup, 5000);
+    }
+    return total;
 }
 
-app.whenReady().then(() => {
+function syncImagesFolder(srcDir, destDir) {
+    if (!fs.existsSync(srcDir)) return 0;
+    fs.mkdirSync(destDir, { recursive: true });
+    let copied = 0;
+    for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        const srcFile = path.join(srcDir, entry.name);
+        const destFile = path.join(destDir, entry.name);
+        try {
+            const srcStat = fs.statSync(srcFile);
+            let needsCopy = !fs.existsSync(destFile);
+            if (!needsCopy) {
+                const destStat = fs.statSync(destFile);
+                if (destStat.size !== srcStat.size) needsCopy = true;
+            }
+            if (needsCopy) {
+                fs.copyFileSync(srcFile, destFile);
+                copied++;
+            }
+        } catch (err) {
+            console.error("Image sync skip:", entry.name, err);
+        }
+    }
+    return copied;
+}
+
+function escapeSqlLiteral(val) {
+    return String(val).replace(/'/g, "''");
+}
+
+async function performAtomicBackup(targetFolder) {
+    if (!targetFolder || !fs.existsSync(targetFolder)) {
+        throw new Error("Backup folder does not exist");
+    }
+    if (backupInFlight) {
+        return { skipped: true };
+    }
+    backupInFlight = true;
+    const tempFile = path.join(targetFolder, `.dzpos_tmp_${Date.now()}.db`);
+    try {
+        const historyDir = path.join(targetFolder, "history");
+        const backupImagesDir = path.join(targetFolder, "product-images");
+        fs.mkdirSync(historyDir, { recursive: true });
+        fs.mkdirSync(backupImagesDir, { recursive: true });
+
+        // Atomic WAL-safe snapshot using SQLite VACUUM INTO
+        if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+        await prisma.$executeRawUnsafe(`VACUUM INTO '${escapeSqlLiteral(tempFile)}'`);
+
+        const latestPath = path.join(targetFolder, "dzpos_latest.db");
+        fs.renameSync(tempFile, latestPath);
+
+        // Maintain rolling 7-day daily history
+        const dateStr = new Date().toISOString().split("T")[0];
+        const dailyPath = path.join(historyDir, `dzpos_${dateStr}.db`);
+        fs.copyFileSync(latestPath, dailyPath);
+
+        const historyFiles = fs
+            .readdirSync(historyDir)
+            .filter((name) => /^dzpos_\d{4}-\d{2}-\d{2}\.db$/.test(name))
+            .sort()
+            .reverse();
+        for (const stale of historyFiles.slice(MAX_DAILY_BACKUPS)) {
+            try {
+                fs.unlinkSync(path.join(historyDir, stale));
+            } catch {
+                // ignore
+            }
+        }
+
+        // Incrementally sync product photos (no duplication across daily backups)
+        syncImagesFolder(imagesDir, backupImagesDir);
+
+        const now = new Date();
+        await prisma.storeSettings.update({
+            where: { id: 1 },
+            data: { lastBackupDate: now },
+        });
+
+        return {
+            success: true,
+            latestPath,
+            dailyPath,
+            lastBackupDate: now,
+            totalFolderBytes: getDirectorySizeBytes(targetFolder),
+        };
+    } catch (err) {
+        try {
+            if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+        } catch {
+            // ignore
+        }
+        throw err;
+    } finally {
+        backupInFlight = false;
+    }
+}
+
+async function runScheduledBackup() {
+    try {
+        const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+        if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
+            await performAtomicBackup(settings.autoBackupPath);
+            console.log("Automated WAL-safe backup completed:", settings.autoBackupPath);
+        }
+    } catch (err) {
+        console.error("Auto backup failed:", err);
+    }
+}
+
+async function restartAutoBackupDaemon() {
+    if (backupTimer) {
+        clearInterval(backupTimer);
+        backupTimer = null;
+    }
+    try {
+        const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+        if (!settings?.autoBackupPath) return;
+        const minutes = Math.max(15, parseInt(settings.backupIntervalMinutes, 10) || 60);
+        backupTimer = setInterval(runScheduledBackup, minutes * 60 * 1000);
+    } catch (err) {
+        console.error("Failed to schedule auto backup:", err);
+    }
+}
+
+function registerImageProtocol() {
+    protocol.handle("pos-img", (request) => {
+        try {
+            const urlObj = new URL(request.url);
+            const rawName = decodeURIComponent(urlObj.hostname || urlObj.pathname.replace(/^\/+/, ""));
+            const cleanName = path.basename(rawName);
+            const fullPath = path.join(imagesDir, cleanName);
+            if (!cleanName || !fs.existsSync(fullPath)) {
+                return new Response("Not Found", { status: 404 });
+            }
+            const ext = path.extname(cleanName).toLowerCase();
+            const mime =
+                ext === ".png"
+                    ? "image/png"
+                    : ext === ".webp"
+                    ? "image/webp"
+                    : ext === ".gif"
+                    ? "image/gif"
+                    : "image/jpeg";
+            const buffer = fs.readFileSync(fullPath);
+            return new Response(buffer, {
+                status: 200,
+                headers: {
+                    "Content-Type": mime,
+                    "Cache-Control": "public, max-age=31536000",
+                },
+            });
+        } catch (err) {
+            console.error("pos-img protocol error:", err);
+            return new Response("Error", { status: 500 });
+        }
+    });
+}
+
+app.whenReady().then(async () => {
+    registerImageProtocol();
     createWindow();
-    startAutoBackupDaemon();
+    await restartAutoBackupDaemon();
+    setTimeout(runScheduledBackup, 8000);
 });
+
+app.on("before-quit", async (event) => {
+    if (quitBackupDone) return;
+    try {
+        const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+        if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
+            event.preventDefault();
+            quitBackupDone = true;
+            await performAtomicBackup(settings.autoBackupPath).catch((e) => console.error("Quit backup failed:", e));
+            app.quit();
+        }
+    } catch {
+        quitBackupDone = true;
+    }
+});
+
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 
 ipcMain.handle("get-products", async () => {
@@ -268,7 +474,7 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         );
         const total = Number(countRows[0]?.cnt || 0);
         const items = await prisma.$queryRawUnsafe(
-            `SELECT id, barcode, name, description, costPrice, sellingPrice, stock, alertStock, categoryId
+            `SELECT id, barcode, name, description, imagePath, costPrice, sellingPrice, stock, alertStock, categoryId
              FROM Product
              WHERE sellingPrice > 0 AND stock <= alertStock ${searchSql}
              ORDER BY stock ASC, name ASC
@@ -359,8 +565,217 @@ ipcMain.handle("get-low-stock-alerts", async () => {
 });
 
 ipcMain.handle("get-categories", async () => await prisma.category.findMany());
-ipcMain.handle("create-product", async (event, data) => await prisma.product.create({ data }));
-ipcMain.handle("update-product", async (event, { id, ...data }) => await prisma.product.update({ where: { id }, data }));
+
+// Duplicate-safe product creation: if barcode already exists in the 42k catalog,
+// either updates cleanly when updateIfExists=true or returns structured { duplicate: true, existing }.
+ipcMain.handle("create-product", async (event, rawData) => {
+    const { updateIfExists, ...data } = rawData || {};
+    const cleanBarcode = data.barcode ? String(data.barcode).trim() : null;
+    const payload = { ...data, barcode: cleanBarcode };
+
+    if (cleanBarcode) {
+        const existing = await prisma.product.findFirst({
+            where: { OR: [{ barcode: cleanBarcode }, { description: cleanBarcode }] }
+        });
+        if (existing) {
+            if (updateIfExists) {
+                if (existing.imagePath && payload.imagePath !== undefined && payload.imagePath !== existing.imagePath) {
+                    safeRemoveImageFile(existing.imagePath);
+                }
+                const updated = await prisma.product.update({
+                    where: { id: existing.id },
+                    data: {
+                        name: payload.name || existing.name,
+                        costPrice: payload.costPrice ?? existing.costPrice,
+                        sellingPrice: payload.sellingPrice ?? existing.sellingPrice,
+                        stock: payload.stock ?? existing.stock,
+                        alertStock: payload.alertStock ?? existing.alertStock,
+                        ...(payload.imagePath !== undefined ? { imagePath: payload.imagePath } : {}),
+                    },
+                });
+                return { ...updated, _wasUpdated: true };
+            }
+            return { _duplicate: true, existing };
+        }
+    }
+
+    return await prisma.product.create({ data: payload });
+});
+
+ipcMain.handle("update-product", async (event, { id, ...data }) => {
+    const existing = await prisma.product.findUnique({ where: { id } });
+    if (!existing) throw new Error("Product not found");
+
+    const payload = { ...data };
+    if (payload.barcode !== undefined) {
+        payload.barcode = payload.barcode ? String(payload.barcode).trim() : null;
+        if (payload.barcode && payload.barcode !== existing.barcode) {
+            const clash = await prisma.product.findUnique({ where: { barcode: payload.barcode } });
+            if (clash && clash.id !== id) {
+                return { _duplicate: true, existing: clash };
+            }
+        }
+    }
+
+    if (existing.imagePath && payload.imagePath !== undefined && payload.imagePath !== existing.imagePath) {
+        safeRemoveImageFile(existing.imagePath);
+    }
+
+    return await prisma.product.update({ where: { id }, data: payload });
+});
+
+// Product Image Import (Zero external deps — uses Electron built-in nativeImage)
+ipcMain.handle("select-product-image", async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog({
+        properties: ["openFile"],
+        filters: [
+            { name: "Images", extensions: ["jpg", "jpeg", "png", "webp", "bmp"] }
+        ]
+    });
+    if (canceled || !filePaths || filePaths.length === 0) return null;
+
+    const srcPath = filePaths[0];
+    const ext = path.extname(srcPath).toLowerCase();
+    fs.mkdirSync(imagesDir, { recursive: true });
+
+    const img = nativeImage.createFromPath(srcPath);
+    if (!img.isEmpty()) {
+        const size = img.getSize();
+        const resized = size.width > 320 ? img.resize({ width: 320, quality: "good" }) : img;
+        const filename = `img_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.jpg`;
+        fs.writeFileSync(path.join(imagesDir, filename), resized.toJPEG(82));
+        return { filename, url: `pos-img://${filename}` };
+    }
+
+    // Fallback copy if nativeImage cannot decode (e.g., certain WebP variants)
+    const stat = fs.statSync(srcPath);
+    if (stat.size > 5 * 1024 * 1024) {
+        throw new Error("Image file is too large (max 5 MB)");
+    }
+    const safeExt = [".jpg", ".jpeg", ".png", ".webp", ".bmp"].includes(ext) ? ext : ".jpg";
+    const filename = `img_${Date.now()}_${crypto.randomBytes(4).toString("hex")}${safeExt}`;
+    fs.copyFileSync(srcPath, path.join(imagesDir, filename));
+    return { filename, url: `pos-img://${filename}` };
+});
+
+ipcMain.handle("delete-product-image", async (event, filename) => {
+    safeRemoveImageFile(filename);
+    return true;
+});
+
+// Catalog Stats & Protected Wipe Controls
+ipcMain.handle("get-catalog-stats", async () => {
+    const [totalProducts, unpricedProducts, pricedProducts, linkedRows] = await Promise.all([
+        prisma.product.count(),
+        prisma.product.count({ where: { sellingPrice: { lte: 0 } } }),
+        prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
+        prisma.$queryRawUnsafe(`SELECT COUNT(DISTINCT productId) as cnt FROM SaleItem`),
+    ]);
+    let dbSizeBytes = 0;
+    try {
+        if (fs.existsSync(dbPath)) dbSizeBytes = fs.statSync(dbPath).size;
+    } catch {
+        // ignore
+    }
+    let imagesCount = 0;
+    let imagesSizeBytes = 0;
+    try {
+        if (fs.existsSync(imagesDir)) {
+            for (const entry of fs.readdirSync(imagesDir, { withFileTypes: true })) {
+                if (entry.isFile()) {
+                    imagesCount++;
+                    imagesSizeBytes += fs.statSync(path.join(imagesDir, entry.name)).size;
+                }
+            }
+        }
+    } catch {
+        // ignore
+    }
+    return {
+        totalProducts,
+        unpricedProducts,
+        pricedProducts,
+        linkedToSalesProducts: Number(linkedRows[0]?.cnt || 0),
+        dbSizeBytes,
+        imagesCount,
+        imagesSizeBytes,
+    };
+});
+
+ipcMain.handle("clear-unpriced-catalog", async (event, { userId } = {}) => {
+    // Safety backup if backup folder is configured
+    const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+    if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
+        await performAtomicBackup(settings.autoBackupPath).catch((e) => console.error("Pre-clear backup failed:", e));
+    }
+
+    const beforeCount = await prisma.product.count();
+    await prisma.$executeRawUnsafe(
+        `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem)`
+    );
+    await prisma.$executeRawUnsafe(`VACUUM`);
+    const remainingCount = await prisma.product.count();
+    const deletedCount = Math.max(0, beforeCount - remainingCount);
+
+    await prisma.auditLog.create({
+        data: {
+            action: "CLEAR_UNPRICED_CATALOG",
+            details: `Suppression des articles non tarifés (0 DA) : ${deletedCount} supprimés, ${remainingCount} conservés`,
+            userId: userId || null,
+        },
+    });
+
+    const dbSizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
+    return { deletedCount, remainingCount, dbSizeBytes };
+});
+
+ipcMain.handle("clear-all-products", async (event, { force = false, userId } = {}) => {
+    const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+    if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
+        await performAtomicBackup(settings.autoBackupPath).catch((e) => console.error("Pre-clear backup failed:", e));
+    }
+
+    const beforeCount = await prisma.product.count();
+    if (force) {
+        await prisma.$transaction(async (tx) => {
+            await tx.saleItem.deleteMany({});
+            await tx.product.deleteMany({});
+        });
+    } else {
+        await prisma.$executeRawUnsafe(
+            `DELETE FROM Product WHERE id NOT IN (SELECT DISTINCT productId FROM SaleItem)`
+        );
+    }
+
+    // Remove unused product image files
+    const keptImages = new Set(
+        (await prisma.product.findMany({ where: { imagePath: { not: null } }, select: { imagePath: true } }))
+            .map((p) => p.imagePath)
+            .filter(Boolean)
+    );
+    if (fs.existsSync(imagesDir)) {
+        for (const entry of fs.readdirSync(imagesDir, { withFileTypes: true })) {
+            if (entry.isFile() && !keptImages.has(entry.name)) {
+                safeRemoveImageFile(entry.name);
+            }
+        }
+    }
+
+    await prisma.$executeRawUnsafe(`VACUUM`);
+    const remainingCount = await prisma.product.count();
+    const deletedCount = Math.max(0, beforeCount - remainingCount);
+
+    await prisma.auditLog.create({
+        data: {
+            action: "CLEAR_ALL_PRODUCTS",
+            details: `Réinitialisation du catalogue : ${deletedCount} supprimés, ${remainingCount} conservés${force ? " (forcé)" : ""}`,
+            userId: userId || null,
+        },
+    });
+
+    const dbSizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
+    return { deletedCount, remainingCount, dbSizeBytes };
+});
 
 // DELETE PRODUCT — supports force delete with cascade
 ipcMain.handle("delete-product", async (event, arg) => {
@@ -381,6 +796,10 @@ ipcMain.handle("delete-product", async (event, arg) => {
             throw new Error('هذا المنتج مرتبط بمبيعات. استخدم الحذف القسري لمسح السجل.');
         }
         await prisma.product.delete({ where: { id } });
+    }
+
+    if (product.imagePath) {
+        safeRemoveImageFile(product.imagePath);
     }
 
     // Log the action in Arabic
@@ -563,6 +982,164 @@ ipcMain.handle("select-backup-folder", async () => {
         return filePaths[0];
     }
     return null;
+});
+
+ipcMain.handle("backup-now", async (event, customFolder) => {
+    let targetFolder = customFolder;
+    if (!targetFolder) {
+        const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+        targetFolder = settings?.autoBackupPath;
+    }
+    if (!targetFolder || !fs.existsSync(targetFolder)) {
+        throw new Error("Aucun dossier de sauvegarde valide sélectionné.");
+    }
+    return await performAtomicBackup(targetFolder);
+});
+
+ipcMain.handle("list-backups", async (event, customFolder) => {
+    let targetFolder = customFolder;
+    if (!targetFolder) {
+        const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+        targetFolder = settings?.autoBackupPath;
+    }
+    if (!targetFolder || !fs.existsSync(targetFolder)) {
+        return { latest: null, history: [], totalFolderBytes: 0, imagesCount: 0 };
+    }
+
+    const inspectFile = (fullPath, label) => {
+        if (!fs.existsSync(fullPath)) return null;
+        const st = fs.statSync(fullPath);
+        return {
+            name: path.basename(fullPath),
+            label: label || path.basename(fullPath),
+            fullPath,
+            sizeBytes: st.size,
+            modifiedAt: st.mtime.toISOString(),
+        };
+    };
+
+    const latest = inspectFile(path.join(targetFolder, "dzpos_latest.db"), "dzpos_latest.db");
+    const historyDir = path.join(targetFolder, "history");
+    const history = [];
+    if (fs.existsSync(historyDir)) {
+        for (const name of fs.readdirSync(historyDir)) {
+            if (/\.db$/i.test(name)) {
+                const info = inspectFile(path.join(historyDir, name), name);
+                if (info) history.push(info);
+            }
+        }
+    }
+    // Also detect legacy backup_dzpos_*.db files placed directly in targetFolder
+    for (const name of fs.readdirSync(targetFolder)) {
+        if (/^backup_dzpos_.*\.db$/i.test(name)) {
+            const info = inspectFile(path.join(targetFolder, name), name);
+            if (info) history.push(info);
+        }
+    }
+    history.sort((a, b) => new Date(b.modifiedAt) - new Date(a.modifiedAt));
+
+    let imagesCount = 0;
+    const backupImagesDir = path.join(targetFolder, "product-images");
+    if (fs.existsSync(backupImagesDir)) {
+        imagesCount = fs.readdirSync(backupImagesDir).filter((f) => !f.startsWith(".")).length;
+    }
+
+    return {
+        latest,
+        history,
+        totalFolderBytes: getDirectorySizeBytes(targetFolder),
+        imagesCount,
+    };
+});
+
+ipcMain.handle("select-backup-file", async () => {
+    const { canceled, filePaths } = await dialog.showOpenDialog({
+        properties: ["openFile"],
+        filters: [{ name: "Dz POS Database Backup", extensions: ["db", "sqlite"] }],
+    });
+    if (canceled || !filePaths || filePaths.length === 0) return null;
+    return filePaths[0];
+});
+
+ipcMain.handle("restore-backup", async (event, { filePath } = {}) => {
+    if (!filePath || !fs.existsSync(filePath)) {
+        throw new Error("Fichier de sauvegarde introuvable.");
+    }
+
+    // 1. Validate SQLite magic header
+    const headerBuf = Buffer.alloc(16);
+    const fd = fs.openSync(filePath, "r");
+    try {
+        fs.readSync(fd, headerBuf, 0, 16, 0);
+    } finally {
+        fs.closeSync(fd);
+    }
+    if (headerBuf.toString("utf8", 0, 15) !== "SQLite format 3") {
+        throw new Error("Fichier invalide : ce n'est pas une base SQLite Dz POS Pro.");
+    }
+
+    // 2. Validate required Dz POS Pro tables using SQLite ATTACH (read-only structure check)
+    let attached = false;
+    try {
+        await prisma.$executeRawUnsafe(`ATTACH DATABASE '${escapeSqlLiteral(filePath)}' AS verify_restore`);
+        attached = true;
+        const tables = await prisma.$queryRawUnsafe(
+            `SELECT name FROM verify_restore.sqlite_master WHERE type='table'`
+        );
+        const tableNames = new Set(tables.map((t) => t.name));
+        if (!tableNames.has("Product") || !tableNames.has("User") || !tableNames.has("StoreSettings")) {
+            throw new Error("Base de données incompatible : tables Dz POS Pro manquantes.");
+        }
+    } finally {
+        if (attached) {
+            await prisma.$executeRawUnsafe(`DETACH DATABASE verify_restore`).catch(() => {});
+        }
+    }
+
+    // 3. Create pre-restore safety snapshot of current live database
+    const safetyPath = `${dbPath}.before_restore`;
+    try {
+        if (fs.existsSync(safetyPath)) fs.unlinkSync(safetyPath);
+        await prisma.$executeRawUnsafe(`VACUUM INTO '${escapeSqlLiteral(safetyPath)}'`);
+    } catch (e) {
+        console.error("Safety pre-restore snapshot warning:", e);
+    }
+
+    // 4. Cleanly disconnect Prisma, remove stale WAL/SHM files, and copy restored DB
+    await prisma.$disconnect();
+    for (const suffix of ["-wal", "-shm"]) {
+        const walFile = `${dbPath}${suffix}`;
+        if (fs.existsSync(walFile)) {
+            try {
+                fs.unlinkSync(walFile);
+            } catch {
+                // ignore
+            }
+        }
+    }
+    fs.copyFileSync(filePath, dbPath);
+
+    // 5. Restore accompanying product-images folder if present beside backup or parent of history/
+    const backupDir = path.dirname(filePath);
+    const candidateImgDirs = [
+        path.join(backupDir, "product-images"),
+        path.join(path.dirname(backupDir), "product-images"),
+    ];
+    for (const candidate of candidateImgDirs) {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+            syncImagesFolder(candidate, imagesDir);
+            break;
+        }
+    }
+
+    // 6. Cleanly relaunch so Prisma reconnects to the restored DB
+    quitBackupDone = true;
+    setTimeout(() => {
+        app.relaunch();
+        app.exit(0);
+    }, 300);
+
+    return { restored: true, relaunching: true };
 });
 ipcMain.handle("get-daily-stats", async () => {
     const start = new Date(); start.setHours(0,0,0,0);

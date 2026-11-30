@@ -173,9 +173,9 @@ export default function ReportsView() {
             </p>
           </div>
 
-          <div className="flex-1 w-full">
+          <div className="flex-1 w-full min-h-[260px]">
             {!loading ? (
-              <ResponsiveContainer width="100%" height="100%">
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={240}>
                 <BarChart data={weeklyStats} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke={gridColor} vertical={false} />
                   <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: textColor, fontSize: 12 }} dy={10} />
@@ -213,9 +213,9 @@ export default function ReportsView() {
         <div className="flex flex-col gap-6">
           <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-6 flex flex-col h-[280px]">
             <h3 className="text-lg font-bold text-slate-800 dark:text-white mb-4">{t('payment_analysis')}</h3>
-            <div className="flex-1">
+            <div className="flex-1 min-h-[180px]">
               {!loading && (
-                <ResponsiveContainer width="100%" height="100%">
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={180}>
                   <PieChart>
                     <Pie
                       data={localizedPaymentMethods}

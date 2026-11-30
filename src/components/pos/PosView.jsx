@@ -12,10 +12,12 @@ import {
   TrendingUp,
   Banknote,
   Tag,
+  ImagePlus,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ConfirmDialog from '../ui/ConfirmDialog';
+import ProductThumb from '../ui/ProductThumb';
 
 export default function PosView() {
   const { t, tr, currency, storeSettings, validateAlgerianPhone } = useAppContext();
@@ -44,6 +46,9 @@ export default function PosView() {
   // Quick-Price modal for newly scanned 0-price catalog articles
   const [pricePromptProduct, setPricePromptProduct] = useState(null);
   const [quickPriceInput, setQuickPriceInput] = useState('');
+  const [quickNameInput, setQuickNameInput] = useState('');
+  const [quickImagePath, setQuickImagePath] = useState('');
+  const [quickTempImage, setQuickTempImage] = useState(null);
 
   // UI States
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
@@ -217,6 +222,9 @@ export default function PosView() {
       if (!product.sellingPrice || product.sellingPrice <= 0) {
         setPricePromptProduct(product);
         setQuickPriceInput('');
+        setQuickNameInput(product.name || '');
+        setQuickImagePath(product.imagePath || '');
+        setQuickTempImage(null);
         setTimeout(() => quickPriceInputRef.current?.focus(), 60);
         return;
       }
@@ -225,22 +233,55 @@ export default function PosView() {
     [pushProductToCart]
   );
 
+  const handleCloseQuickPrice = async () => {
+    if (quickTempImage && window.electronAPI?.deleteProductImage) {
+      await window.electronAPI.deleteProductImage(quickTempImage).catch(() => {});
+    }
+    setQuickTempImage(null);
+    setPricePromptProduct(null);
+  };
+
+  const handleQuickPickImage = async () => {
+    if (!window.electronAPI?.selectProductImage) return;
+    try {
+      const res = await window.electronAPI.selectProductImage();
+      if (res?.filename) {
+        if (quickTempImage && quickTempImage !== res.filename && window.electronAPI?.deleteProductImage) {
+          await window.electronAPI.deleteProductImage(quickTempImage).catch(() => {});
+        }
+        setQuickTempImage(res.filename);
+        setQuickImagePath(res.filename);
+      }
+    } catch (err) {
+      console.error('Quick image pick error:', err);
+    }
+  };
+
   const handleConfirmQuickPrice = async (e) => {
     if (e) e.preventDefault();
     if (!pricePromptProduct) return;
     const price = parseFloat(quickPriceInput);
     if (!Number.isFinite(price) || price <= 0) return;
 
+    const cleanName = quickNameInput.trim() || pricePromptProduct.name;
     try {
-      let updated = { ...pricePromptProduct, sellingPrice: price };
+      let updated = {
+        ...pricePromptProduct,
+        name: cleanName,
+        sellingPrice: price,
+        imagePath: quickImagePath || null,
+      };
       if (window.electronAPI?.updateProduct) {
         updated = await window.electronAPI.updateProduct({
           id: pricePromptProduct.id,
+          name: cleanName,
           sellingPrice: price,
+          imagePath: quickImagePath || null,
         });
       }
       pushProductToCart(updated);
       setSearchResults((prev) => prev.map((p) => (p.id === updated.id ? updated : p)));
+      setQuickTempImage(null);
       setPricePromptProduct(null);
       setQuickPriceInput('');
       setTimeout(() => searchInputRef.current?.focus(), 80);
@@ -455,28 +496,31 @@ export default function PosView() {
                   <button
                     key={product.id}
                     onClick={() => addToCart(product)}
-                    className="p-3 bg-white dark:bg-slate-700 border border-slate-100 dark:border-slate-600 rounded-2xl text-start hover:border-brand-500 hover:shadow-md transition-all active:scale-95 group"
+                    className="p-3 bg-white dark:bg-slate-700 border border-slate-100 dark:border-slate-600 rounded-2xl text-start hover:border-brand-500 hover:shadow-md transition-all active:scale-95 group flex items-center gap-3"
                   >
-                    <h4 className="font-bold text-slate-800 dark:text-white group-hover:text-brand-500 transition-colors line-clamp-1 text-sm">
-                      {product.name}
-                    </h4>
-                    <p className="text-[10px] text-slate-400 font-mono mb-1">{product.barcode || '---'}</p>
-                    <div className="flex justify-between items-end">
-                      {product.sellingPrice > 0 ? (
-                        <span className="text-brand-600 dark:text-brand-400 font-bold">
-                          {product.sellingPrice} {currency}
-                        </span>
-                      ) : (
-                        <span className="text-amber-600 dark:text-amber-400 text-xs font-bold flex items-center gap-1">
-                          <Tag className="w-3 h-3" />
-                          {tr('تحديد السعر', 'Définir prix', 'Set price')}
-                        </span>
-                      )}
-                      {product.stock > 0 && (
-                        <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-600 text-slate-500 dark:text-slate-300">
-                          {t('stock')}: {product.stock}
-                        </span>
-                      )}
+                    <ProductThumb imagePath={product.imagePath} name={product.name} size="md" />
+                    <div className="min-w-0 flex-1">
+                      <h4 className="font-bold text-slate-800 dark:text-white group-hover:text-brand-500 transition-colors line-clamp-1 text-sm">
+                        {product.name}
+                      </h4>
+                      <p className="text-[10px] text-slate-400 font-mono mb-1">{product.barcode || '---'}</p>
+                      <div className="flex justify-between items-end">
+                        {product.sellingPrice > 0 ? (
+                          <span className="text-brand-600 dark:text-brand-400 font-bold">
+                            {product.sellingPrice} {currency}
+                          </span>
+                        ) : (
+                          <span className="text-amber-600 dark:text-amber-400 text-xs font-bold flex items-center gap-1">
+                            <Tag className="w-3 h-3" />
+                            {tr('تحديد السعر', 'Définir prix', 'Set price')}
+                          </span>
+                        )}
+                        {product.stock > 0 && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-600 text-slate-500 dark:text-slate-300">
+                            {t('stock')}: {product.stock}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </button>
                 ))}
@@ -505,9 +549,13 @@ export default function PosView() {
                           onClick={() => addToCart(p)}
                           className="flex items-center gap-2.5 p-2.5 bg-slate-50 dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-2xl hover:border-brand-500 hover:shadow-sm transition-all text-start"
                         >
-                          <div className="w-8 h-8 rounded-lg bg-brand-500/10 flex items-center justify-center font-bold text-brand-600 text-xs shrink-0">
-                            {idx + 1}
-                          </div>
+                          {p.imagePath ? (
+                            <ProductThumb imagePath={p.imagePath} name={p.name} size="sm" />
+                          ) : (
+                            <div className="w-10 h-10 rounded-xl bg-brand-500/10 flex items-center justify-center font-bold text-brand-600 text-xs shrink-0">
+                              {idx + 1}
+                            </div>
+                          )}
                           <div className="min-w-0">
                             <p className="text-sm font-bold text-slate-700 dark:text-slate-200 truncate">{p.name}</p>
                             <p className="text-xs text-brand-500 font-bold">
@@ -677,8 +725,9 @@ export default function PosView() {
             {cart.map((item) => (
               <div
                 key={item.product.id}
-                className="p-3.5 bg-slate-50 dark:bg-slate-900/40 rounded-2xl flex items-center gap-4 group border border-transparent hover:border-brand-500/10 hover:bg-white dark:hover:bg-slate-700 shadow-sm transition-all"
+                className="p-3.5 bg-slate-50 dark:bg-slate-900/40 rounded-2xl flex items-center gap-3 group border border-transparent hover:border-brand-500/10 hover:bg-white dark:hover:bg-slate-700 shadow-sm transition-all"
               >
+                <ProductThumb imagePath={item.product.imagePath} name={item.product.name} size="sm" />
                 <div className="min-w-0 flex-1">
                   <h5 className="text-sm font-bold text-slate-800 dark:text-gray-100 leading-snug line-clamp-2 mb-2">
                     {item.product.name}
@@ -816,22 +865,45 @@ export default function PosView() {
         </div>
       </div>
 
-      {/* Quick Price Modal for 0-priced articles from the 42k catalog */}
+      {/* Quick Price + Optional Rename / Photo Modal for 0-priced articles from the 42k catalog */}
       <Modal
         isOpen={!!pricePromptProduct}
-        onClose={() => setPricePromptProduct(null)}
+        onClose={handleCloseQuickPrice}
         title={tr('تحديد سعر البيع', 'Définir le prix de vente', 'Set Selling Price')}
         size="sm"
       >
         {pricePromptProduct && (
           <form onSubmit={handleConfirmQuickPrice} className="space-y-4">
-            <div className="p-3 bg-slate-50 dark:bg-slate-900 rounded-2xl text-center">
-              <p className="font-bold text-slate-800 dark:text-white">{pricePromptProduct.name}</p>
-              <p className="text-xs text-slate-400 font-mono mt-1">{pricePromptProduct.barcode}</p>
+            <div className="p-3 bg-slate-50 dark:bg-slate-900 rounded-2xl flex items-center gap-3">
+              <ProductThumb imagePath={quickImagePath} name={quickNameInput} size="lg" />
+              <div className="flex-1 min-w-0">
+                <p className="text-[11px] text-slate-400 font-mono">{pricePromptProduct.barcode}</p>
+                <button
+                  type="button"
+                  onClick={handleQuickPickImage}
+                  className="mt-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-brand-500 text-xs font-bold text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5"
+                >
+                  <ImagePlus className="w-3.5 h-3.5 text-brand-500" />
+                  {quickImagePath
+                    ? tr('تغيير الصورة', 'Changer photo', 'Change photo')
+                    : tr('إضافة صورة', 'Ajouter photo', 'Add photo')}
+                </button>
+              </div>
             </div>
             <div>
-              <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-                {t('selling_price')} ({currency})
+              <label className="block text-[11px] font-bold text-slate-500 mb-1 uppercase tracking-wider">
+                {t('product_name')} ({tr('يمكن تعديله', 'modifiable', 'editable')})
+              </label>
+              <input
+                type="text"
+                value={quickNameInput}
+                onChange={(e) => setQuickNameInput(e.target.value)}
+                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-bold outline-none focus:border-brand-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider">
+                {t('selling_price')} ({currency}) *
               </label>
               <input
                 ref={quickPriceInputRef}
@@ -843,13 +915,13 @@ export default function PosView() {
                 value={quickPriceInput}
                 onChange={(e) => setQuickPriceInput(e.target.value)}
                 placeholder="100"
-                className="w-full text-center text-3xl font-black bg-slate-50 dark:bg-slate-900 border-2 border-brand-500 rounded-2xl p-4 outline-none text-brand-600 dark:text-brand-400"
+                className="w-full text-center text-3xl font-black bg-slate-50 dark:bg-slate-900 border-2 border-brand-500 rounded-2xl p-3.5 outline-none text-brand-600 dark:text-brand-400"
               />
-              <p className="text-[11px] text-slate-400 mt-2 text-center">
+              <p className="text-[11px] text-slate-400 mt-1.5 text-center">
                 {tr(
-                  'سيتم حفظ هذا السعر تلقائياً للمرات القادمة وإضافته للسلة.',
-                  'Ce prix sera sauvegardé automatiquement pour les prochains scans.',
-                  'This price will be saved automatically for future scans.'
+                  'اضغط Enter لحفظ السعر والصورة تلقائياً للمرات القادمة.',
+                  'Appuyez sur Entrée pour enregistrer et ajouter au panier.',
+                  'Press Enter to save automatically for future scans.'
                 )}
               </p>
             </div>

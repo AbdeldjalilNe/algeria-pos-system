@@ -6,7 +6,6 @@ import {
   Save,
   FileText,
   Percent,
-  Database,
   Image,
   Users,
   Trash2,
@@ -17,9 +16,10 @@ import {
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
+import DataManagementPanel from './DataManagementPanel';
 
 export default function SettingsView() {
-  const { t, tr, locale, user, refreshSettings } = useAppContext();
+  const { t, tr, user, refreshSettings } = useAppContext();
 
   // Store Settings (DB Backed)
   const [storeName, setStoreName] = useState('Dz POS Pro');
@@ -33,6 +33,7 @@ export default function SettingsView() {
   const [barcodePrinter, setBarcodePrinter] = useState('');
   const [storeLogo, setStoreLogo] = useState('');
   const [autoBackupPath, setAutoBackupPath] = useState('');
+  const [backupIntervalMinutes, setBackupIntervalMinutes] = useState(60);
   const [lastBackupDate, setLastBackupDate] = useState(null);
 
   // Installed OS Printers
@@ -80,6 +81,7 @@ export default function SettingsView() {
           setBarcodePrinter(data.barcodePrinter || '');
           setStoreLogo(data.storeLogo || '');
           setAutoBackupPath(data.autoBackupPath || '');
+          setBackupIntervalMinutes(data.backupIntervalMinutes || 60);
           setLastBackupDate(data.lastBackupDate || null);
         }
       } catch (err) {
@@ -130,6 +132,7 @@ export default function SettingsView() {
           barcodePrinter,
           storeLogo,
           autoBackupPath,
+          backupIntervalMinutes: parseInt(backupIntervalMinutes, 10) || 60,
         });
         await refreshSettings();
         setShowSuccess(true);
@@ -507,78 +510,24 @@ export default function SettingsView() {
         </form>
       </div>
 
-      {/* Auto Backup */}
-      <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-6 max-w-2xl mt-8">
-        <h3 className="font-bold text-lg text-slate-800 dark:text-white flex items-center gap-2 border-b border-slate-100 dark:border-slate-700 pb-2 mb-4">
-          <Database className="w-5 h-5 text-brand-500" />
-          {t('data_management')}
-        </h3>
-
-        <div className="space-y-6">
-          <div className="p-5 bg-blue-50 dark:bg-blue-500/5 rounded-xl border border-blue-100 dark:border-blue-500/20 space-y-4">
-            <div>
-              <p className="font-bold text-blue-800 dark:text-blue-300">
-                {tr('النسخ الاحتياطي التلقائي (محلي / USB)', 'Sauvegarde automatique (Locale / Clé USB)', 'Automated Backup')}
-              </p>
-              <p className="text-xs text-blue-600 dark:text-blue-400 mt-1">
-                {tr(
-                  'اختر مجلداً (مثل فلاش ديسك أو قرص D) ليقوم النظام بحفظ نسخة يومية تلقائياً.',
-                  'Sélectionnez un dossier (ex. clé USB ou disque D) pour une sauvegarde quotidienne automatique.',
-                  'Select a folder (like USB drive or Google Drive folder) for daily auto-backups.'
-                )}
-              </p>
-            </div>
-
-            <div className="flex gap-2 items-center">
-              <input
-                type="text"
-                readOnly
-                value={autoBackupPath}
-                placeholder={tr('لم يتم تحديد مسار...', 'Aucun dossier sélectionné...', 'No path selected...')}
-                className="flex-1 bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 rounded-lg px-3 py-2.5 text-sm text-slate-700 dark:text-slate-300 outline-none font-mono"
-              />
-              <button
-                type="button"
-                onClick={async () => {
-                  const folder = await window.electronAPI.selectBackupFolder();
-                  if (folder) setAutoBackupPath(folder);
-                }}
-                className="bg-blue-500 hover:bg-blue-600 text-white px-4 py-2.5 rounded-lg text-sm font-bold transition-colors"
-              >
-                {tr('تحديد مجلد', 'Parcourir', 'Browse')}
-              </button>
-              {autoBackupPath && (
-                <button
-                  type="button"
-                  onClick={() => setAutoBackupPath('')}
-                  className="bg-red-100 hover:bg-red-200 text-red-600 dark:bg-red-900/30 dark:text-red-400 px-3 py-2.5 rounded-lg text-sm font-bold transition-colors"
-                >
-                  {tr('إلغاء', 'Effacer', 'Clear')}
-                </button>
-              )}
-            </div>
-
-            {lastBackupDate && (
-              <p className="text-xs font-bold text-green-600 dark:text-green-400 flex items-center gap-1">
-                <Database className="w-3 h-3" />
-                {tr('آخر نسخة تلقائية:', 'Dernière sauvegarde :', 'Last auto-backup at:')}{' '}
-                {new Date(lastBackupDate).toLocaleString(locale)}
-              </p>
-            )}
-
-            {autoBackupPath && (
-              <p className="text-xs text-orange-500 dark:text-orange-400">
-                *{' '}
-                {tr(
-                  'تأكد من الضغط على زر (حفظ الإعدادات) في الأعلى لتطبيق هذا المسار.',
-                  'N’oubliez pas de cliquer sur « Enregistrer les paramètres » ci-dessus.',
-                  "Don't forget to Save Settings above to apply this path."
-                )}
-              </p>
-            )}
-          </div>
-        </div>
-      </div>
+      {/* Auto-Save Backup, Import/Restore & 42k Catalog Reset */}
+      <DataManagementPanel
+        autoBackupPath={autoBackupPath}
+        setAutoBackupPath={setAutoBackupPath}
+        backupIntervalMinutes={backupIntervalMinutes}
+        setBackupIntervalMinutes={setBackupIntervalMinutes}
+        lastBackupDate={lastBackupDate}
+        setLastBackupDate={setLastBackupDate}
+        onSaveBackupConfig={async (nextFolder, nextInterval) => {
+          if (window.electronAPI?.updateStoreSettings) {
+            await window.electronAPI.updateStoreSettings({
+              autoBackupPath: nextFolder,
+              backupIntervalMinutes: parseInt(nextInterval, 10) || 60,
+            });
+            await refreshSettings();
+          }
+        }}
+      />
 
       {/* Password Change */}
       <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-6 max-w-2xl mt-8">

@@ -3,6 +3,7 @@ import { PackageOpen, AlertTriangle, Plus, Search, Edit, Trash2, ChevronLeft, Ch
 import { useAppContext } from '../../context/AppProvider';
 import AddProductModal from './AddProductModal';
 import ConfirmDialog from '../ui/ConfirmDialog';
+import ProductThumb from '../ui/ProductThumb';
 
 const PAGE_SIZE = 50;
 
@@ -215,7 +216,12 @@ export default function InventoryView() {
                 products.map((p) => (
                   <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/20 transition-colors">
                     <td className="p-3.5 font-mono text-xs text-slate-600 dark:text-slate-300">{p.barcode || '---'}</td>
-                    <td className="p-3.5 font-semibold text-slate-800 dark:text-slate-100 text-sm">{p.name}</td>
+                    <td className="p-3.5">
+                      <div className="flex items-center gap-3">
+                        <ProductThumb imagePath={p.imagePath} name={p.name} size="sm" />
+                        <span className="font-semibold text-slate-800 dark:text-slate-100 text-sm">{p.name}</span>
+                      </div>
+                    </td>
                     <td className="p-3.5 text-slate-600 dark:text-slate-400 font-mono text-sm">
                       {p.costPrice} <span className="text-[10px]">{currency}</span>
                     </td>

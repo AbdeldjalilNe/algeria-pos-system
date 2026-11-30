@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { Barcode, Search, Printer, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ReactBarcode from 'react-barcode';
+import ProductThumb from '../ui/ProductThumb';
 
 const PAGE_SIZE = 40;
 
@@ -116,9 +117,12 @@ export default function BarcodesView() {
                       : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 border border-transparent cursor-pointer'
                   }`}
                 >
-                  <div className="min-w-0 pe-3">
-                    <div className="font-bold text-slate-800 dark:text-white mb-0.5 truncate">{product.name}</div>
-                    <div className="text-xs text-slate-500 font-mono tracking-wider">{product.barcode}</div>
+                  <div className="flex items-center gap-3 min-w-0 pe-3">
+                    <ProductThumb imagePath={product.imagePath} name={product.name} size="sm" />
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-800 dark:text-white mb-0.5 truncate">{product.name}</div>
+                      <div className="text-xs text-slate-500 font-mono tracking-wider">{product.barcode}</div>
+                    </div>
                   </div>
                   <div className="font-black text-brand-600 dark:text-brand-400 shrink-0">
                     {product.sellingPrice} {currency}
