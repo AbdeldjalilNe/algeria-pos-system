@@ -3,7 +3,8 @@ import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 
 export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct }) {
-  const { lang, t } = useAppContext();
+  const { t, tr, currency } = useAppContext();
+  const [errorMsg, setErrorMsg] = useState('');
   const [formData, setFormData] = useState({
     name: '',
     barcode: '',
@@ -14,6 +15,7 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
   });
 
   useEffect(() => {
+    setErrorMsg('');
     if (editingProduct) {
       setFormData({
         name: editingProduct.name || '',
@@ -25,39 +27,51 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
       });
     } else {
       setFormData({
-        name: '', barcode: '', costPrice: '', sellingPrice: '', stock: '', alertStock: '5'
+        name: '',
+        barcode: '',
+        costPrice: '',
+        sellingPrice: '',
+        stock: '',
+        alertStock: '5',
       });
     }
   }, [editingProduct, isOpen]);
 
   const handleSubmit = async (e) => {
     if (e) e.preventDefault();
+    setErrorMsg('');
     const data = {
-      name: formData.name,
-      barcode: formData.barcode || null,
+      name: formData.name.trim(),
+      barcode: formData.barcode.trim() || null,
       costPrice: parseFloat(formData.costPrice) || 0,
       sellingPrice: parseFloat(formData.sellingPrice) || 0,
       stock: parseFloat(formData.stock) || 0,
       alertStock: parseFloat(formData.alertStock) || 5,
     };
 
-    // Strict Validation: Compile Logic
-    if (data.sellingPrice < 0 || data.costPrice < 0 || data.stock < -9999) { // minimal safety check
-        return; 
+    if (!data.name || data.sellingPrice < 0 || data.costPrice < 0 || data.stock < -9999) {
+      return;
     }
-    
+
     if (window.electronAPI) {
-        try {
-            if (editingProduct) {
-                await window.electronAPI.updateProduct({ id: editingProduct.id, ...data });
-            } else {
-                await window.electronAPI.createProduct(data);
-            }
-            onAdd();
-            onClose();
-        } catch (err) {
-            console.error(err);
+      try {
+        if (editingProduct) {
+          await window.electronAPI.updateProduct({ id: editingProduct.id, ...data });
+        } else {
+          await window.electronAPI.createProduct(data);
         }
+        onAdd();
+        onClose();
+      } catch (err) {
+        console.error(err);
+        setErrorMsg(
+          tr(
+            'فشل الحفظ (ربما الباركود مستخدم بالفعل)',
+            'Échec de l’enregistrement (ce code-barres existe peut-être déjà)',
+            'Failed to save (barcode may already exist)'
+          )
+        );
+      }
     }
   };
 
@@ -67,15 +81,15 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
 
   const footer = (
     <>
-      <button 
-        type="button" 
+      <button
+        type="button"
         onClick={onClose}
         className="flex-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 px-4 py-3 rounded-xl font-bold transition-all"
       >
         {t('cancel')}
       </button>
-      <button 
-        type="button" 
+      <button
+        type="button"
         onClick={handleSubmit}
         className="flex-1 bg-brand-500 hover:bg-brand-600 text-white px-4 py-3 rounded-xl font-bold transition-all shadow-lg shadow-brand-500/20 active:scale-[0.98]"
       >
@@ -88,49 +102,59 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title={editingProduct ? (lang === 'ar' ? 'تعديل منتج' : 'Edit Product') : t('add_product')}
+      title={editingProduct ? tr('تعديل منتج', 'Modifier l’article', 'Edit Product') : t('add_product')}
       footer={footer}
       size="lg"
     >
       <form onSubmit={handleSubmit} className="space-y-5">
+        {errorMsg && (
+          <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-bold">
+            {errorMsg}
+          </div>
+        )}
         <div>
           <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">{t('barcode')}</label>
-          <input 
-            type="text" 
+          <input
+            type="text"
             name="barcode"
-            autoFocus
+            autoFocus={!editingProduct}
             value={formData.barcode}
             onChange={handleChange}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {
                 e.preventDefault();
-                document.getElementById('product-name-input').focus();
+                document.getElementById('product-name-input')?.focus();
               }
             }}
             className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 font-mono text-lg transition-all"
-            placeholder={lang === 'ar' ? 'مرر الباركود هنا...' : 'Scan barcode here...'}
+            placeholder={tr('مرر الباركود هنا...', 'Scanner le code-barres ici...', 'Scan barcode here...')}
           />
         </div>
-        
+
         <div>
-          <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">{t('product_name')} *</label>
-          <input 
+          <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
+            {t('product_name')} *
+          </label>
+          <input
             id="product-name-input"
-            type="text" 
+            type="text"
             name="name"
             required
             value={formData.name}
             onChange={handleChange}
             className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 text-lg transition-all"
-            placeholder={lang === 'ar' ? 'مثال: حليب كانديا 1 لتر' : 'Example: Candia Milk 1L'}
+            placeholder={tr('مثال: حليب كانديا 1 لتر', 'Ex. : Lait Candia 1L', 'Example: Candia Milk 1L')}
           />
         </div>
-        
+
         <div className="grid grid-cols-2 gap-4">
           <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">{t('buying_price')} ({lang === 'ar' ? 'دج' : 'DZD'})</label>
-            <input 
-              type="number" 
+            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
+              {t('buying_price')} ({currency})
+            </label>
+            <input
+              type="number"
+              step="any"
               name="costPrice"
               value={formData.costPrice}
               onChange={handleChange}
@@ -138,10 +162,14 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
             />
           </div>
           <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">{t('selling_price')} ({lang === 'ar' ? 'دج' : 'DZD'}) *</label>
-            <input 
-              type="number" 
+            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
+              {t('selling_price')} ({currency}) *
+            </label>
+            <input
+              type="number"
+              step="any"
               name="sellingPrice"
+              autoFocus={!!editingProduct}
               required
               value={formData.sellingPrice}
               onChange={handleChange}
@@ -149,12 +177,13 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
             />
           </div>
         </div>
-        
+
         <div className="grid grid-cols-2 gap-4">
           <div>
             <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">{t('stock_qty')}</label>
-            <input 
-              type="number" 
+            <input
+              type="number"
+              step="any"
               name="stock"
               value={formData.stock}
               onChange={handleChange}
@@ -163,8 +192,9 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
           </div>
           <div>
             <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">{t('alert_limit')}</label>
-            <input 
-              type="number" 
+            <input
+              type="number"
+              step="any"
               name="alertStock"
               value={formData.alertStock}
               onChange={handleChange}
@@ -177,4 +207,3 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
     </Modal>
   );
 }
-

@@ -2,48 +2,175 @@ import { createContext, useContext, useState, useEffect } from 'react';
 
 const AppContext = createContext();
 
+const SUPPORTED_LANGS = ['ar', 'fr', 'en'];
+
+const DICT = {
+  // Sidebar & Navigation
+  pos: { ar: 'نقطة البيع', fr: 'Caisse (POS)', en: 'Point of Sale' },
+  inventory: { ar: 'المخزون والمنتجات', fr: 'Stock & Articles', en: 'Inventory' },
+  customers: { ar: 'الزبائن والكريدي', fr: 'Clients & Crédit', en: 'Customers & Credit' },
+  suppliers: { ar: 'الموردون والمشتريات', fr: 'Fournisseurs & Achats', en: 'Suppliers & Purchases' },
+  reports: { ar: 'التقارير', fr: 'Rapports', en: 'Reports' },
+  sales_history: { ar: 'سجل المبيعات', fr: 'Historique des ventes', en: 'Sales History' },
+  settings: { ar: 'الإعدادات', fr: 'Paramètres', en: 'Settings' },
+  barcodes: { ar: 'طباعة الباركود', fr: 'Étiquettes Code-barres', en: 'Barcodes' },
+  audit_logs: { ar: 'سجل النشاطات', fr: 'Journal d’activité', en: 'Audit Logs' },
+
+  // POS View
+  search_product: {
+    ar: 'ابحث عن منتج بالاسم أو الباركود (F4)...',
+    fr: 'Rechercher par nom ou code-barres (F4)...',
+    en: 'Search product by name or barcode (F4)...',
+  },
+  search_product_barcode: {
+    ar: 'امسح الباركود أو ابحث بالاسم (F4)...',
+    fr: 'Scanner code-barres ou rechercher (F4)...',
+    en: 'Scan barcode or search by name (F4)...',
+  },
+  total: { ar: 'الإجمالي', fr: 'Total', en: 'Total' },
+  subtotal: { ar: 'المجموع الفرعي', fr: 'Sous-total', en: 'Subtotal' },
+  pay: { ar: 'دفع نقداً (F1)', fr: 'Encaisser Espèces (F1)', en: 'Pay Cash (F1)' },
+  credit_pay: { ar: 'كريدي (F3)', fr: 'Crédit (F3)', en: 'Credit Pay (F3)' },
+  cart_empty: { ar: 'السلة فارغة', fr: 'Panier vide', en: 'Cart is empty' },
+  select_customer: { ar: 'اختر زبون...', fr: 'Choisir un client...', en: 'Select customer...' },
+  receipt_printing: { ar: 'طباعة التذكرة تلقائياً', fr: 'Imprimer le ticket', en: 'Print Receipt' },
+  sale_id: { ar: 'رقم العملية', fr: 'N° Vente', en: 'Sale ID' },
+  date: { ar: 'التاريخ', fr: 'Date', en: 'Date' },
+  payment_method: { ar: 'طريقة الدفع', fr: 'Paiement', en: 'Payment Method' },
+  customer: { ar: 'الزبون', fr: 'Client', en: 'Customer' },
+  cash: { ar: 'نقداً', fr: 'Espèces', en: 'Cash' },
+  credit: { ar: 'كريدي', fr: 'Crédit', en: 'Credit' },
+  items_count: { ar: 'عدد المنتجات', fr: 'Articles', en: 'Items Count' },
+
+  // Inventory View
+  add_product: { ar: 'إضافة منتج', fr: 'Ajouter un article', en: 'Add Product' },
+  product_name: { ar: 'اسم المنتج', fr: 'Désignation', en: 'Product Name' },
+  barcode: { ar: 'الباركود', fr: 'Code-barres', en: 'Barcode' },
+  buying_price: { ar: 'سعر الشراء', fr: 'Prix d’achat', en: 'Buying Price' },
+  selling_price: { ar: 'سعر البيع', fr: 'Prix de vente', en: 'Selling Price' },
+  stock_qty: { ar: 'الكمية', fr: 'Quantité', en: 'Quantity' },
+  alert_limit: { ar: 'تنبيه النقص', fr: 'Seuil d’alerte', en: 'Alert Limit' },
+  actions: { ar: 'الإجراءات', fr: 'Actions', en: 'Actions' },
+  no_products: { ar: 'لا توجد منتجات', fr: 'Aucun article trouvé', en: 'No products found' },
+
+  // Customers View
+  new_customer: { ar: 'إضافة زبون جديد', fr: 'Nouveau client', en: 'Add New Customer' },
+  customer_name: { ar: 'اسم الزبون', fr: 'Nom du client', en: 'Customer Name' },
+  phone: { ar: 'رقم الهاتف', fr: 'Téléphone', en: 'Phone Number' },
+  total_debt: { ar: 'إجمالي الديون', fr: 'Dette totale', en: 'Total Debt' },
+  add_debt: { ar: 'إضافة دين جديد', fr: 'Ajouter crédit', en: 'Add New Debt' },
+  versement: { ar: 'تسديد دفعة', fr: 'Versement', en: 'Make Payment' },
+  search_customer: { ar: 'ابحث عن زبون...', fr: 'Rechercher un client...', en: 'Search customer...' },
+
+  // Suppliers View
+  new_supplier: { ar: 'إضافة مورد جديد', fr: 'Nouveau fournisseur', en: 'Add New Supplier' },
+  supplier_name: { ar: 'اسم المورد', fr: 'Nom du fournisseur', en: 'Supplier Name' },
+  new_purchase: { ar: 'فاتورة شراء جديدة', fr: 'Nouvel achat (BL)', en: 'New Purchase Order' },
+  payment_to_supplier: { ar: 'تسديد دفعة للمورد', fr: 'Versement fournisseur', en: 'Payment to Supplier' },
+  unpaid_purchases: { ar: 'مستحقات غير مدفوعة', fr: 'Reste à payer', en: 'Unpaid Invoices' },
+
+  // Settings
+  store_name: { ar: 'اسم المحل', fr: 'Nom du magasin', en: 'Store Name' },
+  printer_type: { ar: 'عرض ورق التذكرة', fr: 'Largeur du papier ticket', en: 'Receipt Paper Width' },
+  receipt_printer: { ar: 'طابعة الفواتير (80mm / 58mm)', fr: 'Imprimante Tickets (80mm / 58mm)', en: 'Receipt Printer (80mm / 58mm)' },
+  barcode_printer: { ar: 'طابعة ملصقات الباركود (40×30mm)', fr: 'Imprimante Code-barres (40×30mm)', en: 'Barcode Label Printer (40×30mm)' },
+  save_settings: { ar: 'حفظ الإعدادات', fr: 'Enregistrer les paramètres', en: 'Save Settings' },
+  backup_db: { ar: 'نسخة احتياطية', fr: 'Sauvegarde BDD', en: 'Backup Database' },
+
+  // Common
+  confirm: { ar: 'تأكيد', fr: 'Confirmer', en: 'Confirm' },
+  cancel: { ar: 'إلغاء', fr: 'Annuler', en: 'Cancel' },
+  delete: { ar: 'حذف', fr: 'Supprimer', en: 'Delete' },
+  save: { ar: 'حفظ', fr: 'Enregistrer', en: 'Save' },
+  success: { ar: 'تم بنجاح', fr: 'Succès', en: 'Success' },
+  error: { ar: 'خطأ', fr: 'Erreur', en: 'Error' },
+  loading: { ar: 'جاري التحميل...', fr: 'Chargement...', en: 'Loading...' },
+  backup_success: { ar: 'تم عمل نسخة احتياطية بنجاح', fr: 'Sauvegarde effectuée avec succès', en: 'Backup created successfully' },
+  data_management: { ar: 'إدارة البيانات', fr: 'Gestion des données', en: 'Data Management' },
+  backup_now: { ar: 'حفظ نسخة احتياطية الآن', fr: 'Sauvegarder maintenant', en: 'Backup Now' },
+  top_selling: { ar: 'الأكثر مبيعاً', fr: 'Meilleures ventes', en: 'Top Selling' },
+  payment_analysis: { ar: 'تحليل طرق الدفع', fr: 'Répartition des paiements', en: 'Payment Method Analysis' },
+  login: { ar: 'تسجيل الدخول', fr: 'Connexion', en: 'Login' },
+  username: { ar: 'اسم المستخدم', fr: 'Nom d’utilisateur', en: 'Username' },
+  password: { ar: 'كلمة السر', fr: 'Mot de passe', en: 'Password' },
+  logout: { ar: 'تسجيل الخروج', fr: 'Déconnexion', en: 'Logout' },
+  invalid_login: { ar: 'بيانات الدخول غير صحيحة', fr: 'Identifiants incorrects', en: 'Invalid credentials' },
+  stock: { ar: 'المخزون', fr: 'Stock', en: 'Stock' },
+  cart: { ar: 'السلة', fr: 'Panier', en: 'Cart' },
+  low_stock: { ar: 'تنبيهات المخزون', fr: 'Alertes de stock', en: 'Low Stock' },
+  invalid_phone: {
+    ar: 'رقم هاتف غير صحيح (يجب أن يبدأ بـ 05/06/07 للجوال أو 02/03/04 للثابت)',
+    fr: 'Numéro invalide (Mobile : 05/06/07 — Fixe : 02/03/04)',
+    en: 'Invalid phone number (Mobile: 05/06/07, Landline: 02/03/04...)',
+  },
+  insufficient_stock: { ar: 'الكمية المطلوبة غير متوفرة في المخزون', fr: 'Stock insuffisant', en: 'Insufficient stock available' },
+  payment_exceeds_debt: {
+    ar: 'المبلغ المدفوع أكبر من إجمالي الدين المحدد لهذا الزبون',
+    fr: 'Le montant dépasse la dette totale du client',
+    en: 'Payment exceeds target total debt',
+  },
+  stock_warning: { ar: 'تنبيه: الكمية في المخزون غير كافية', fr: 'Attention : stock insuffisant', en: 'Warning: Insufficient stock' },
+  proceed_anyway: {
+    ar: 'هل تريد المتابعة رغم ذلك؟ (صلاحية مدير فقط)',
+    fr: 'Voulez-vous continuer quand même ? (Admin uniquement)',
+    en: 'Do you want to proceed anyway? (Admin only)',
+  },
+};
+
 export const AppProvider = ({ children }) => {
-  const [lang, setLang] = useState('ar');
+  const [lang, setLangState] = useState('fr');
   const [theme, setTheme] = useState('light');
   const [user, setUser] = useState(null);
-  const [storeSettings, setStoreSettings] = useState({ storeName: 'Dz POS Pro' });
+  const [storeSettings, setStoreSettings] = useState({
+    storeName: 'Dz POS Pro',
+    printerType: '80mm',
+    receiptPrinter: '',
+    barcodePrinter: '',
+  });
   const [loading, setLoading] = useState(true);
 
-  // Load preferences from local storage or defaults
+  const setLang = (nextLang) => {
+    if (SUPPORTED_LANGS.includes(nextLang)) {
+      setLangState(nextLang);
+    }
+  };
+
   useEffect(() => {
     const initApp = async () => {
-        try {
-            const savedLang = localStorage.getItem('dzpos-lang');
-            if (savedLang) setLang(savedLang);
-            
-            const savedTheme = localStorage.getItem('dzpos-theme');
-            if (savedTheme) setTheme(savedTheme);
-
-            const savedUser = localStorage.getItem('dzpos_user');
-            if (savedUser) setUser(JSON.parse(savedUser));
-            
-            if (window.electronAPI) {
-                const dbSettings = await window.electronAPI.getStoreSettings();
-                if (dbSettings) setStoreSettings(dbSettings);
-            }
-        } catch (err) {
-            console.error('App Init Error:', err);
-        } finally {
-            setLoading(false);
+      try {
+        const savedLang = localStorage.getItem('dzpos-lang');
+        if (savedLang && SUPPORTED_LANGS.includes(savedLang)) {
+          setLangState(savedLang);
         }
+
+        const savedTheme = localStorage.getItem('dzpos-theme');
+        if (savedTheme) setTheme(savedTheme);
+
+        const savedUser = localStorage.getItem('dzpos_user');
+        if (savedUser) setUser(JSON.parse(savedUser));
+
+        if (window.electronAPI) {
+          const dbSettings = await window.electronAPI.getStoreSettings();
+          if (dbSettings) setStoreSettings(dbSettings);
+        }
+      } catch (err) {
+        console.error('App Init Error:', err);
+      } finally {
+        setLoading(false);
+      }
     };
-    
+
     initApp();
   }, []);
 
   const login = async (username, password) => {
     if (window.electronAPI) {
-        const result = await window.electronAPI.login({ username, password });
-        if (result) {
-            setUser(result);
-            localStorage.setItem('dzpos_user', JSON.stringify(result));
-            return true;
-        }
+      const result = await window.electronAPI.login({ username, password });
+      if (result) {
+        setUser(result);
+        localStorage.setItem('dzpos_user', JSON.stringify(result));
+        return true;
+      }
     }
     return false;
   };
@@ -54,14 +181,12 @@ export const AppProvider = ({ children }) => {
   };
 
   useEffect(() => {
-    // Apply RTL for Arabic
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
     document.documentElement.lang = lang;
     localStorage.setItem('dzpos-lang', lang);
   }, [lang]);
 
   useEffect(() => {
-    // Apply Dark mode to the root html element
     if (theme === 'dark') {
       document.documentElement.classList.add('dark');
     } else {
@@ -70,128 +195,53 @@ export const AppProvider = ({ children }) => {
     localStorage.setItem('dzpos-theme', theme);
   }, [theme]);
 
-  const toggleLang = () => setLang((prev) => (prev === 'ar' ? 'en' : 'ar'));
+  const toggleLang = () => {
+    setLangState((prev) => {
+      const idx = SUPPORTED_LANGS.indexOf(prev);
+      return SUPPORTED_LANGS[(idx + 1) % SUPPORTED_LANGS.length];
+    });
+  };
+
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
 
   const refreshSettings = async () => {
     if (window.electronAPI) {
-        const dbSettings = await window.electronAPI.getStoreSettings();
-        if (dbSettings) setStoreSettings(dbSettings);
+      const dbSettings = await window.electronAPI.getStoreSettings();
+      if (dbSettings) setStoreSettings(dbSettings);
     }
   };
 
-  const t = (key) => {
-    const dict = {
-      // Sidebar & Navigation
-      'pos': { ar: 'نقطة البيع', en: 'Point of Sale' },
-      'inventory': { ar: 'المخزون', en: 'Inventory' },
-      'customers': { ar: 'الزبائن والكريدي', en: 'Customers & Credit' },
-      'suppliers': { ar: 'الموردون والمشتريات', en: 'Suppliers & Purchases' },
-      'reports': { ar: 'التقارير', en: 'Reports' },
-      'sales_history': { ar: 'سجل المبيعات', en: 'Sales History' },
-      'settings': { ar: 'الإعدادات', en: 'Settings' },
-      
-      // POS View
-      'search_product': { ar: 'ابحث عن منتج بالاسم أو الباركود (F4)...', en: 'Search product by name or barcode (F4)...' },
-      'search_product_barcode': { ar: 'ابحث بالاسم أو الباركود (F4)...', en: 'Search by name/barcode (F4)...' },
-      'total': { ar: 'الإجمالي', en: 'Total' },
-      'subtotal': { ar: 'المجموع الفرعي', en: 'Subtotal' },
-      'pay': { ar: 'دفع نقداً (F1)', en: 'Pay Cash (F1)' },
-      'credit_pay': { ar: 'كريدي (F3)', en: 'Credit Pay (F3)' },
-      'cart_empty': { ar: 'السلة فارغة', en: 'Cart is empty' },
-      'select_customer': { ar: 'اختر زبون...', en: 'Select customer...' },
-      'receipt_printing': { ar: 'طباعة الفاتورة', en: 'Print Receipt' },
-      'sale_id': { ar: 'رقم العملية', en: 'Sale ID' },
-      'date': { ar: 'التاريخ', en: 'Date' },
-      'payment_method': { ar: 'طريقة الدفع', en: 'Payment Method' },
-      'customer': { ar: 'الزبون', en: 'Customer' },
-      'cash': { ar: 'نقداً', en: 'Cash' },
-      'credit': { ar: 'كريدي', en: 'Credit' },
-      'items_count': { ar: 'عدد المنتجات', en: 'Items Count' },
-      
-      // Inventory View
-      'add_product': { ar: 'إضافة منتج', en: 'Add Product' },
-      'product_name': { ar: 'اسم المنتج', en: 'Product Name' },
-      'barcode': { ar: 'الباركود', en: 'Barcode' },
-      'buying_price': { ar: 'سعر الشراء', en: 'Buying Price' },
-      'selling_price': { ar: 'سعر البيع', en: 'Selling Price' },
-      'stock_qty': { ar: 'الكمية', en: 'Quantity' },
-      'alert_limit': { ar: 'تنبيه النقص', en: 'Alert Limit' },
-      'actions': { ar: 'الإجراءات', en: 'Actions' },
-      'no_products': { ar: 'لا توجد منتجات', en: 'No products found' },
-
-      // Customers View
-      'new_customer': { ar: 'إضافة زبون جديد', en: 'Add New Customer' },
-      'customer_name': { ar: 'اسم الزبون', en: 'Customer Name' },
-      'phone': { ar: 'رقم الهاتف', en: 'Phone Number' },
-      'total_debt': { ar: 'إجمالي الديون', en: 'Total Debt' },
-      'add_debt': { ar: 'إضافة دين جديد', en: 'Add New Debt' },
-      'versement': { ar: 'تسديد دفعة', en: 'Make Payment' },
-      'search_customer': { ar: 'ابحث عن زبون...', en: 'Search customer...' },
-
-      // Suppliers View
-      'new_supplier': { ar: 'إضافة مورد جديد', en: 'Add New Supplier' },
-      'supplier_name': { ar: 'اسم المورد', en: 'Supplier Name' },
-      'new_purchase': { ar: 'فاتورة شراء جديدة', en: 'New Purchase Order' },
-      'payment_to_supplier': { ar: 'تسديد دفعة للمورد', en: 'Payment to Supplier' },
-      'unpaid_purchases': { ar: 'مستحقات غير مدفوعة', en: 'Unpaid Invoices' },
-
-      // Settings
-      'store_name': { ar: 'اسم المحل', en: 'Store Name' },
-      'printer_type': { ar: 'نوع الطابعة', en: 'Printer Type' },
-      'save_settings': { ar: 'حفظ الإعدادات', en: 'Save Settings' },
-      'backup_db': { ar: 'نسخة احتياطية', en: 'Backup Database' },
-
-      // Common
-      'confirm': { ar: 'تأكيد', en: 'Confirm' },
-      'cancel': { ar: 'إلغاء', en: 'Cancel' },
-      'delete': { ar: 'حذف', en: 'Delete' },
-      'save': { ar: 'حفظ', en: 'Save' },
-      'success': { ar: 'تم بنجاح', en: 'Success' },
-      'error': { ar: 'خطأ', en: 'Error' },
-      'loading': { ar: 'جاري التحميل...', en: 'Loading...' },
-      'backup_success': { ar: 'تم عمل نسخة احتياطية بنجاح', en: 'Backup created successfully' },
-      'data_management': { ar: 'إدارة البيانات', en: 'Data Management' },
-      'backup_now': { ar: 'حفظ نسخة احتياطية الآن', en: 'Backup Now' },
-      'top_selling': { ar: 'الأكثر مبيعاً', en: 'Top Selling' },
-      'payment_analysis': { ar: 'تحليل طرق الدفع', en: 'Payment Method Analysis' },
-      'login': { ar: 'تسجيل الدخول', en: 'Login' },
-      'username': { ar: 'اسم المستخدم', en: 'Username' },
-      'password': { ar: 'كلمة السر', en: 'Password' },
-      'logout': { ar: 'تسجيل الخروج', en: 'Logout' },
-      'invalid_login': { ar: 'بيانات الدخول غير صحيحة', en: 'Invalid credentials' },
-      'stock': { ar: 'المخزون', en: 'Stock' },
-      'cart': { ar: 'السلة', en: 'Cart' },
-      
-      // Phase 2 Additions
-      'expenses': { ar: 'المصاريف العامة', en: 'Expenses' },
-      'barcodes': { ar: 'الباركود', en: 'Barcodes' },
-      'audit_logs': { ar: 'سجل النشاطات', en: 'Audit Logs' },
-      'low_stock': { ar: 'نفاذ المخزون', en: 'Low Stock' },
-      'invalid_phone': { ar: 'رقم هاتف غير صحيح (يجب أن يبدأ بـ 05/06/07 للجوال أو 02/03/04 للثابت)', en: 'Invalid phone number (Mobile: 05/06/07, Landline: 02/03/04...)' },
-      'insufficient_stock': { ar: 'الكمية المطلوبة غير متوفرة في المخزون', en: 'Insufficient stock available' },
-      'payment_exceeds_debt': { ar: 'المبلغ المدفوع أكبر من إجمالي الدين المحدد لهذا الزبون', en: 'Payment exceeds target total debt' },
-      'stock_warning': { ar: 'تنبيه: الكمية في المخزون غير كافية', en: 'Warning: Insufficient stock' },
-      'proceed_anyway': { ar: 'هل تريد المتابعة رغم ذلك؟ (صلاحية مدير فقط)', en: 'Do you want to proceed anyway? (Admin only)' },
-    };
-    return dict[key]?.[lang] || key;
-  };
+  const t = (key) => DICT[key]?.[lang] || DICT[key]?.fr || DICT[key]?.en || key;
+  const tr = (ar, fr, en) => (lang === 'ar' ? ar : lang === 'fr' ? fr : en);
+  const currency = lang === 'ar' ? 'دج' : lang === 'fr' ? 'DA' : 'DZD';
+  const locale = lang === 'ar' ? 'ar-DZ' : lang === 'fr' ? 'fr-DZ' : 'en-US';
 
   return (
-    <AppContext.Provider value={{ 
-      lang, setLang, 
-      theme, setTheme, 
-      user, login, logout,
-      storeSettings, refreshSettings,
-      t, loading,
-      toggleLang, toggleTheme,
-      validateAlgerianPhone: (phone) => {
-        if (!phone) return false;
-        // Algerian format: 0(5|6|7) + 8 digits OR 0(2|3|4) + 7 digits
-        const regex = /^0[2-7]\d{7,8}$/;
-        return regex.test(phone.replace(/\s/g, ''));
-      }
-    }}>
+    <AppContext.Provider
+      value={{
+        lang,
+        setLang,
+        theme,
+        setTheme,
+        user,
+        login,
+        logout,
+        storeSettings,
+        refreshSettings,
+        t,
+        tr,
+        currency,
+        locale,
+        loading,
+        toggleLang,
+        toggleTheme,
+        validateAlgerianPhone: (phone) => {
+          if (!phone) return false;
+          const regex = /^0[2-7]\d{7,8}$/;
+          return regex.test(phone.replace(/\s/g, ''));
+        },
+      }}
+    >
       {children}
     </AppContext.Provider>
   );

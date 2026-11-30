@@ -2,23 +2,32 @@ import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle } from 'lucide-react
 import { useState, useEffect, useRef } from 'react';
 import { useAppContext } from '../../context/AppProvider';
 
+const LANG_OPTIONS = [
+  { code: 'ar', label: 'AR' },
+  { code: 'fr', label: 'FR' },
+  { code: 'en', label: 'EN' },
+];
+
 export default function Header() {
-  const { lang, toggleLang, theme, toggleTheme, storeSettings, t } = useAppContext();
-  const [lowStockProducts, setLowStockProducts] = useState([]);
+  const { lang, setLang, theme, toggleTheme, storeSettings, t, tr } = useAppContext();
+  const [alertState, setAlertState] = useState({ totalCount: 0, outOfStock: [], lowStock: [] });
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);
 
   const fetchLowStock = async () => {
-    if (window.electronAPI) {
-      const prods = await window.electronAPI.getProducts();
-      const problematic = prods.filter(p => p.stock <= p.alertStock);
-      setLowStockProducts(problematic);
+    if (window.electronAPI?.getLowStockAlerts) {
+      try {
+        const res = await window.electronAPI.getLowStockAlerts();
+        if (res) setAlertState(res);
+      } catch (err) {
+        console.error('Failed to fetch low stock alerts:', err);
+      }
     }
   };
 
   useEffect(() => {
     fetchLowStock();
-    const interval = setInterval(fetchLowStock, 10000);
+    const interval = setInterval(fetchLowStock, 15000);
     return () => clearInterval(interval);
   }, []);
 
@@ -32,11 +41,10 @@ export default function Header() {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const outOfStock = lowStockProducts.filter(p => p.stock <= 0);
-  const lowStock = lowStockProducts.filter(p => p.stock > 0 && p.stock <= p.alertStock);
+  const { totalCount, outOfStock, lowStock } = alertState;
 
   return (
-    <header className="h-16 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between px-4 lg:px-6 shadow-sm z-50 transition-colors">
+    <header className="h-16 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between px-4 lg:px-6 shadow-sm z-50 transition-colors no-print">
       <div className="flex items-center">
         <h2 className="text-brand-600 dark:text-brand-400 font-bold text-lg lg:text-xl truncate max-w-[200px] lg:max-w-md">
           {storeSettings?.storeName || 'Dz POS Pro'}
@@ -48,38 +56,50 @@ export default function Header() {
           <button
             onClick={() => setIsDropdownOpen(!isDropdownOpen)}
             className={`relative flex items-center justify-center p-2 rounded-xl border transition-all ${
-              lowStockProducts.length > 0 
-                ? 'text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20 hover:bg-red-100' 
+              totalCount > 0
+                ? 'text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/20 hover:bg-red-100'
                 : 'text-slate-400 border-slate-200 dark:border-slate-700'
             }`}
+            title={t('low_stock')}
           >
-             <Bell className={`w-5 h-5 ${lowStockProducts.length > 0 ? 'animate-pulse' : ''}`} />
-             {lowStockProducts.length > 0 && (
-               <span className="absolute -top-1 -right-1 bg-red-600 text-white text-[10px] font-black w-4 h-4 flex items-center justify-center rounded-full border-2 border-white dark:border-slate-800">
-                  {lowStockProducts.length}
-               </span>
-             )}
+            <Bell className={`w-5 h-5 ${totalCount > 0 ? 'animate-pulse' : ''}`} />
+            {totalCount > 0 && (
+              <span className="absolute -top-1 -right-1 bg-red-600 text-white text-[10px] font-black min-w-4 h-4 px-1 flex items-center justify-center rounded-full border-2 border-white dark:border-slate-800">
+                {totalCount > 99 ? '99+' : totalCount}
+              </span>
+            )}
           </button>
 
           {isDropdownOpen && (
-            <div className={`absolute top-full mt-2 w-72 bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-100 dark:border-slate-700 overflow-hidden z-50 ${lang === 'ar' ? 'left-0' : 'right-0'}`}>
+            <div
+              className={`absolute top-full mt-2 w-72 bg-white dark:bg-slate-800 rounded-2xl shadow-2xl border border-slate-100 dark:border-slate-700 overflow-hidden z-50 ${
+                lang === 'ar' ? 'left-0' : 'right-0'
+              }`}
+            >
               <div className="p-3 bg-slate-50 dark:bg-slate-700/50 border-b border-slate-100 dark:border-slate-700 flex items-center justify-between">
                 <span className="font-bold text-sm text-slate-800 dark:text-white">{t('low_stock')}</span>
-                <span className="px-2 py-0.5 bg-red-500 text-white text-[10px] font-bold rounded-lg">{lowStockProducts.length}</span>
+                <span className="px-2 py-0.5 bg-red-500 text-white text-[10px] font-bold rounded-lg">{totalCount}</span>
               </div>
 
               <div className="max-h-80 overflow-y-auto">
                 {outOfStock.length > 0 && (
                   <div className="p-2 space-y-1">
-                    <p className="px-2 py-1 text-[10px] font-black text-red-500 uppercase tracking-widest">{lang === 'ar' ? 'نفذت من المخزون' : 'Out of Stock'}</p>
-                    {outOfStock.map(p => (
-                      <div key={p.id} className="flex items-center gap-3 p-2 hover:bg-red-50 dark:hover:bg-red-500/5 rounded-xl transition-colors group">
+                    <p className="px-2 py-1 text-[10px] font-black text-red-500 uppercase tracking-widest">
+                      {tr('نفذت من المخزون', 'Rupture de stock', 'Out of Stock')}
+                    </p>
+                    {outOfStock.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex items-center gap-3 p-2 hover:bg-red-50 dark:hover:bg-red-500/5 rounded-xl transition-colors"
+                      >
                         <div className="w-8 h-8 rounded-lg bg-red-100 dark:bg-red-500/20 flex items-center justify-center shrink-0">
                           <XCircle className="w-4 h-4 text-red-600" />
                         </div>
                         <div className="min-w-0">
                           <p className="text-xs font-bold text-slate-800 dark:text-white truncate">{p.name}</p>
-                          <p className="text-[10px] text-red-500 font-bold">{lang === 'ar' ? 'غير متوفر' : 'Unavailable'}</p>
+                          <p className="text-[10px] text-red-500 font-bold">
+                            {tr('غير متوفر', 'Indisponible', 'Unavailable')}
+                          </p>
                         </div>
                       </div>
                     ))}
@@ -88,24 +108,31 @@ export default function Header() {
 
                 {lowStock.length > 0 && (
                   <div className="p-2 space-y-1 border-t border-slate-50 dark:border-slate-700/50">
-                    <p className="px-2 py-1 text-[10px] font-black text-amber-500 uppercase tracking-widest">{lang === 'ar' ? 'مخزون منخفض' : 'Low Stock Warning'}</p>
-                    {lowStock.map(p => (
-                      <div key={p.id} className="flex items-center gap-3 p-2 hover:bg-amber-50 dark:hover:bg-amber-500/5 rounded-xl transition-colors group">
+                    <p className="px-2 py-1 text-[10px] font-black text-amber-500 uppercase tracking-widest">
+                      {tr('مخزون منخفض', 'Stock faible', 'Low Stock Warning')}
+                    </p>
+                    {lowStock.map((p) => (
+                      <div
+                        key={p.id}
+                        className="flex items-center gap-3 p-2 hover:bg-amber-50 dark:hover:bg-amber-500/5 rounded-xl transition-colors"
+                      >
                         <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-500/20 flex items-center justify-center shrink-0">
                           <AlertTriangle className="w-4 h-4 text-amber-600" />
                         </div>
                         <div className="min-w-0">
                           <p className="text-xs font-bold text-slate-800 dark:text-white truncate">{p.name}</p>
-                          <p className="text-[10px] text-amber-600 font-bold">{lang === 'ar' ? 'الكمية:' : 'Stock:'} {p.stock}</p>
+                          <p className="text-[10px] text-amber-600 font-bold">
+                            {tr('الكمية:', 'Stock :', 'Stock:')} {p.stock}
+                          </p>
                         </div>
                       </div>
                     ))}
                   </div>
                 )}
 
-                {lowStockProducts.length === 0 && (
+                {totalCount === 0 && (
                   <div className="p-10 text-center text-slate-400 font-bold text-xs italic">
-                    {lang === 'ar' ? 'كل المنتجات متوفرة' : 'No stock warnings'}
+                    {tr('لا توجد تنبيهات مخزون', 'Aucune alerte de stock', 'No stock warnings')}
                   </div>
                 )}
               </div>
@@ -113,19 +140,32 @@ export default function Header() {
           )}
         </div>
 
-        <button
-          onClick={toggleLang}
-          className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors flex items-center gap-2 border border-slate-200 dark:border-slate-700"
-          title="تغيير اللغة / Change Language"
+        {/* 3-Language Selector: AR | FR | EN */}
+        <div
+          className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+          title={tr('تغيير اللغة', 'Changer la langue', 'Change Language')}
         >
-          <Languages className="w-5 h-5 text-brand-500" />
-          <span className="text-sm font-bold uppercase">{lang}</span>
-        </button>
+          <Languages className="w-4 h-4 text-brand-500 mx-1.5" />
+          {LANG_OPTIONS.map((opt) => (
+            <button
+              key={opt.code}
+              type="button"
+              onClick={() => setLang(opt.code)}
+              className={`px-2 py-1 rounded-lg text-xs font-black transition-all ${
+                lang === opt.code
+                  ? 'bg-brand-500 text-white shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
 
         <button
           onClick={toggleTheme}
           className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors border border-slate-200 dark:border-slate-700"
-          title="تغيير المظهر / Toggle Theme"
+          title={tr('تغيير المظهر', 'Changer le thème', 'Toggle Theme')}
         >
           {theme === 'light' ? <Moon className="w-5 h-5 text-brand-500" /> : <Sun className="w-5 h-5 text-yellow-500" />}
         </button>

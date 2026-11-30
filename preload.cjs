@@ -2,6 +2,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('electronAPI', {
   getProducts: () => ipcRenderer.invoke('get-products'),
+  getProductsPaginated: (params) => ipcRenderer.invoke('get-products-paginated', params),
+  getProductByBarcode: (barcode) => ipcRenderer.invoke('get-product-by-barcode', barcode),
+  getLowStockAlerts: () => ipcRenderer.invoke('get-low-stock-alerts'),
   getCategories: () => ipcRenderer.invoke('get-categories'),
   createProduct: (data) => ipcRenderer.invoke('create-product', data),
   updateProduct: (data) => ipcRenderer.invoke('update-product', data),
@@ -27,16 +30,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createSupplier: (data) => ipcRenderer.invoke('create-supplier', data),
   deleteSupplier: (data) => ipcRenderer.invoke('delete-supplier', data),
   addPurchase: (data) => ipcRenderer.invoke('add-purchase', data),
-  printReceipt: (printerName) => ipcRenderer.invoke('print-receipt', printerName),
+  printReceipt: (options) => ipcRenderer.invoke('print-receipt', options),
+  printBarcode: (options) => ipcRenderer.invoke('print-barcode', options),
   // Store Settings
   getStoreSettings: () => ipcRenderer.invoke('get-store-settings'),
   updateStoreSettings: (data) => ipcRenderer.invoke('update-store-settings', data),
   
   // Phase 2
   getPrinters: () => ipcRenderer.invoke('get-printers'),
-  getExpenses: () => ipcRenderer.invoke('get-expenses'),
-  createExpense: (data) => ipcRenderer.invoke('create-expense', data),
-  deleteExpense: (id) => ipcRenderer.invoke('delete-expense', id),
   getAuditLogs: () => ipcRenderer.invoke('get-audit-logs'),
   createAuditLog: (data) => ipcRenderer.invoke('create-audit-log', data),
 });

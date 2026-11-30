@@ -39,7 +39,7 @@
   @apply bg-slate-400 dark:bg-slate-600;
 }
 
-/* Printing logic */
+/* Printing logic — only the active template prints so Receipt & Barcode never collide */
 @media print {
   @page {
     margin: 0;
@@ -53,9 +53,12 @@
     display: none !important;
   }
   .print-only {
+    display: none !important;
+  }
+  .print-only.print-active {
     display: block !important;
   }
-  #root > :not(.print-only) {
+  #root > :not(.print-active) {
     display: none !important;
   }
 }

@@ -16,7 +16,7 @@ export default function ConfirmDialog({
   checkboxLabel = "",
   options = [] // Array of { id, label, defaultChecked }
 }) {
-  const { lang, t } = useAppContext();
+  const { t, tr } = useAppContext();
   const [isChecked, setIsChecked] = React.useState(false);
   const [optionsState, setOptionsState] = React.useState({});
 
@@ -113,7 +113,7 @@ export default function ConfirmDialog({
             onClick={onClose}
             className={`flex-1 px-4 py-3 rounded-xl font-bold text-white shadow-lg transition-transform active:scale-95 ${current.btn}`}
           >
-            {lang === 'ar' ? 'فهمت' : 'OK'}
+            {tr('فهمت', 'Compris', 'OK')}
           </button>
       )}
     </div>

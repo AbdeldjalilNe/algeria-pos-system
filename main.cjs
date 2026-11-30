@@ -64,6 +64,7 @@ const prisma = new PrismaClient({
 
 async function runMigrations() {
     try {
+        await prisma.$queryRawUnsafe(`PRAGMA journal_mode = WAL;`);
         const tableInfo = await prisma.$queryRawUnsafe(`PRAGMA table_info(StoreSettings)`);
         const cols = tableInfo.map(col => col.name);
 
@@ -76,6 +77,16 @@ async function runMigrations() {
         if (!cols.includes('firstRunDate')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN firstRunDate DATETIME`);
         }
+        if (!cols.includes('receiptPrinter')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN receiptPrinter TEXT NOT NULL DEFAULT ''`);
+        }
+        if (!cols.includes('barcodePrinter')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE StoreSettings ADD COLUMN barcodePrinter TEXT NOT NULL DEFAULT ''`);
+        }
+
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_name_idx ON Product(name)`);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_description_idx ON Product(description)`);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_sellingPrice_idx ON Product(sellingPrice)`);
     } catch (err) {
         console.error("Migration failed:", err);
     }
@@ -207,7 +218,146 @@ app.whenReady().then(() => {
 });
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
 
-ipcMain.handle("get-products", async () => await prisma.product.findMany({ include: { category: true } }));
+ipcMain.handle("get-products", async () => {
+    return await prisma.product.findMany({
+        take: 100,
+        orderBy: [{ sellingPrice: 'desc' }, { name: 'asc' }],
+        include: { category: true }
+    });
+});
+
+// Scaled product query for 42,000+ Algerian catalog articles
+ipcMain.handle("get-products-paginated", async (event, params = {}) => {
+    const rawSearch = (params.search || '').trim();
+    const page = Math.max(1, parseInt(params.page, 10) || 1);
+    const pageSize = Math.min(100, Math.max(10, parseInt(params.pageSize, 10) || 50));
+    const filter = params.filter || 'all'; // 'all' | 'priced' | 'in_stock' | 'low_stock'
+    const withBarcodeOnly = !!params.withBarcodeOnly;
+
+    const conditions = [];
+    if (withBarcodeOnly) {
+        conditions.push({ barcode: { not: null } }, { barcode: { not: '' } });
+    }
+    if (filter === 'priced') {
+        conditions.push({ sellingPrice: { gt: 0 } });
+    } else if (filter === 'in_stock') {
+        conditions.push({ stock: { gt: 0 } });
+    }
+
+    if (rawSearch) {
+        const tokens = rawSearch.split(/\s+/).filter(Boolean).slice(0, 5);
+        for (const token of tokens) {
+            conditions.push({
+                OR: [
+                    { name: { contains: token } },
+                    { barcode: { contains: token } },
+                    { description: { contains: token } }
+                ]
+            });
+        }
+    }
+
+    if (filter === 'low_stock') {
+        // Only active priced items where stock <= alertStock (SQLite raw for column comparison)
+        const likeArg = `%${rawSearch}%`;
+        const searchSql = rawSearch ? `AND (name LIKE ? OR barcode LIKE ? OR description LIKE ?)` : '';
+        const args = rawSearch ? [likeArg, likeArg, likeArg] : [];
+        const countRows = await prisma.$queryRawUnsafe(
+            `SELECT COUNT(*) as cnt FROM Product WHERE sellingPrice > 0 AND stock <= alertStock ${searchSql}`,
+            ...args
+        );
+        const total = Number(countRows[0]?.cnt || 0);
+        const items = await prisma.$queryRawUnsafe(
+            `SELECT id, barcode, name, description, costPrice, sellingPrice, stock, alertStock, categoryId
+             FROM Product
+             WHERE sellingPrice > 0 AND stock <= alertStock ${searchSql}
+             ORDER BY stock ASC, name ASC
+             LIMIT ? OFFSET ?`,
+            ...args, pageSize, (page - 1) * pageSize
+        );
+        const [totalCatalog, pricedCount] = await Promise.all([
+            prisma.product.count(),
+            prisma.product.count({ where: { sellingPrice: { gt: 0 } } })
+        ]);
+        return {
+            items,
+            total,
+            totalCatalog,
+            pricedCount,
+            page,
+            pageSize,
+            totalPages: Math.max(1, Math.ceil(total / pageSize))
+        };
+    }
+
+    const where = conditions.length > 0 ? { AND: conditions } : {};
+    const [items, total, totalCatalog, pricedCount] = await Promise.all([
+        prisma.product.findMany({
+            where,
+            orderBy: [
+                { sellingPrice: 'desc' },
+                { stock: 'desc' },
+                { name: 'asc' }
+            ],
+            skip: (page - 1) * pageSize,
+            take: pageSize
+        }),
+        prisma.product.count({ where }),
+        prisma.product.count(),
+        prisma.product.count({ where: { sellingPrice: { gt: 0 } } })
+    ]);
+
+    // If user typed an exact barcode, ensure it appears first
+    if (rawSearch && page === 1 && !items.some(p => p.barcode === rawSearch)) {
+        const exact = await prisma.product.findFirst({
+            where: { OR: [{ barcode: rawSearch }, { description: rawSearch }] }
+        });
+        if (exact) {
+            items.unshift(exact);
+            if (items.length > pageSize) items.pop();
+        }
+    }
+
+    return {
+        items,
+        total,
+        totalCatalog,
+        pricedCount,
+        page,
+        pageSize,
+        totalPages: Math.max(1, Math.ceil(total / pageSize))
+    };
+});
+
+// O(log N) exact barcode scan lookup (matches Code Barre OR secondary Référence EAN)
+ipcMain.handle("get-product-by-barcode", async (event, rawCode) => {
+    const code = (rawCode || '').trim();
+    if (!code) return null;
+    const byBarcode = await prisma.product.findUnique({ where: { barcode: code } });
+    if (byBarcode) return byBarcode;
+    return await prisma.product.findFirst({ where: { description: code } });
+});
+
+// Fast low-stock alert query (active priced items only, never scans/returns all 42k catalog items)
+ipcMain.handle("get-low-stock-alerts", async () => {
+    const countRows = await prisma.$queryRawUnsafe(
+        `SELECT COUNT(*) as cnt FROM Product WHERE sellingPrice > 0 AND stock <= alertStock`
+    );
+    const totalCount = Number(countRows[0]?.cnt || 0);
+    const items = await prisma.$queryRawUnsafe(
+        `SELECT id, name, barcode, stock, alertStock, sellingPrice
+         FROM Product
+         WHERE sellingPrice > 0 AND stock <= alertStock
+         ORDER BY stock ASC, name ASC
+         LIMIT 30`
+    );
+    return {
+        totalCount,
+        outOfStock: items.filter(p => p.stock <= 0),
+        lowStock: items.filter(p => p.stock > 0 && p.stock <= p.alertStock)
+    };
+});
+
 ipcMain.handle("get-categories", async () => await prisma.category.findMany());
 ipcMain.handle("create-product", async (event, data) => await prisma.product.create({ data }));
 ipcMain.handle("update-product", async (event, { id, ...data }) => await prisma.product.update({ where: { id }, data }));
@@ -314,16 +464,6 @@ ipcMain.handle("get-sales", async () => await prisma.sale.findMany({ include: { 
 // CREATE SALE — auto-registers credit debt when payment is CREDIT
 ipcMain.handle("create-sale", async (event, data) => {
     return await prisma.$transaction(async (tx) => {
-        // Stock integrity check
-        if (!data.force) {
-            for (const item of data.items) {
-                const prod = await tx.product.findUnique({ where: { id: item.product.id } });
-                if (prod.stock < item.qty) {
-                    throw new Error(`المنتج "${prod.name}" غير متوفر بكمية كافية (المتوفر: ${prod.stock})`);
-                }
-            }
-        }
-
         const sale = await tx.sale.create({
             data: {
                 totalAmount: data.totalAmount, paidAmount: data.paidAmount, paymentType: data.paymentType, customerId: data.customerId,
@@ -332,8 +472,12 @@ ipcMain.handle("create-sale", async (event, data) => {
             include: { items: { include: { product: true } }, customer: true }
         });
         
-        for (const item of data.items) { 
-            await tx.product.update({ where: { id: item.product.id }, data: { stock: { decrement: item.qty } } }); 
+        for (const item of data.items) {
+            const prod = await tx.product.findUnique({ where: { id: item.product.id }, select: { stock: true } });
+            if (prod && prod.stock > 0) {
+                const nextStock = Math.max(0, prod.stock - item.qty);
+                await tx.product.update({ where: { id: item.product.id }, data: { stock: nextStock } });
+            }
         }
         
         // Auto-register credit debt if payment type is CREDIT
@@ -343,7 +487,7 @@ ipcMain.handle("create-sale", async (event, data) => {
                     customerId: data.customerId,
                     amount: data.totalAmount,
                     type: 'DEBT',
-                    note: `فاتورة بيع #${sale.id}`
+                    note: `Facture #${sale.id}`
                 }
             });
         }
@@ -434,22 +578,14 @@ ipcMain.handle("get-daily-stats", async () => {
         }, 0);
     }, 0);
     
-    // Deduct today's expenses for net profit
-    const todayExpenses = await prisma.expense.findMany({
-        where: { date: { gte: start } }
-    });
-    const totalExpenses = todayExpenses.reduce((sum, e) => sum + e.amount, 0);
-    const netProfit = grossProfit - totalExpenses;
-
     const allDebts = await prisma.creditDebt.findMany();
     const totalUnpaidCredit = allDebts.reduce((sum, d) => {
         return d.type === 'DEBT' ? sum + d.amount : sum - d.amount;
     }, 0);
-    return { totalRevenue, totalProfit: netProfit, totalUnpaidCredit: Math.max(0, totalUnpaidCredit) };
+    return { totalRevenue, totalProfit: grossProfit, totalUnpaidCredit: Math.max(0, totalUnpaidCredit) };
 });
 ipcMain.handle("get-weekly-stats", async () => {
     const days = [];
-    const dayNames = ['الأحد', 'الاثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
     for (let i = 6; i >= 0; i--) {
         const date = new Date();
         date.setDate(date.getDate() - i);
@@ -459,7 +595,7 @@ ipcMain.handle("get-weekly-stats", async () => {
             where: { createdAt: { gte: start, lte: end } }
         });
         const total = sales.reduce((sum, s) => sum + s.totalAmount, 0);
-        days.push({ name: dayNames[date.getDay()], value: total });
+        days.push({ dayIndex: date.getDay(), date: date.toISOString().split('T')[0], value: total });
     }
     return days;
 });
@@ -467,15 +603,24 @@ ipcMain.handle("get-extended-reports", async () => {
     const saleItems = await prisma.saleItem.findMany({
         include: { product: true }
     });
-    const productMap = {};
+    const productMap = new Map();
     for (const item of saleItems) {
-        const name = item.product ? item.product.name : 'Unknown';
-        productMap[name] = (productMap[name] || 0) + item.quantity;
+        if (!item.product) continue;
+        const key = item.product.id;
+        const existing = productMap.get(key);
+        if (existing) {
+            existing.value += item.quantity;
+        } else {
+            productMap.set(key, {
+                name: item.product.name,
+                value: item.quantity,
+                product: item.product
+            });
+        }
     }
-    const topProducts = Object.entries(productMap)
-        .map(([name, value]) => ({ name, value }))
+    const topProducts = Array.from(productMap.values())
         .sort((a, b) => b.value - a.value)
-        .slice(0, 5);
+        .slice(0, 8);
 
     const allSales = await prisma.sale.findMany();
     let cashTotal = 0;
@@ -488,8 +633,8 @@ ipcMain.handle("get-extended-reports", async () => {
         }
     }
     const paymentMethods = [
-        { name: 'نقدي', value: cashTotal },
-        { name: 'كريدي', value: creditTotal }
+        { key: 'cash', value: cashTotal },
+        { key: 'credit', value: creditTotal }
     ];
 
     return { topProducts, paymentMethods };
@@ -540,52 +685,57 @@ ipcMain.handle("get-printers", async (event) => {
     }
 });
 
-ipcMain.handle("print-receipt", async (event, printerName) => {
+ipcMain.handle("print-receipt", async (event, arg) => {
+    const opts = typeof arg === 'string' ? { deviceName: arg } : (arg || {});
+    const deviceName = opts.deviceName ? String(opts.deviceName).trim() : '';
+    const printOpts = {
+        silent: true,
+        printBackground: true,
+        color: false,
+        margins: { marginType: 'none' },
+        landscape: false,
+        header: '',
+        footer: '',
+        usePrinterDefaultPageSize: true
+    };
+    if (deviceName) {
+        printOpts.deviceName = deviceName;
+    }
     return new Promise((resolve) => {
-        event.sender.print({
-            silent: true,
-            printBackground: true,
-            deviceName: printerName || undefined,
-            color: false,
-            margins: { marginType: 'none' },
-            landscape: false,
-            header: '',
-            footer: ''
-        }, (success, failureReason) => {
+        event.sender.print(printOpts, (success, failureReason) => {
             resolve({ success, reason: failureReason });
         });
     });
 });
 
-// Expenses
-ipcMain.handle("get-expenses", async () => await prisma.expense.findMany({ orderBy: { createdAt: 'desc' } }));
-ipcMain.handle("create-expense", async (event, data) => {
-    const { userId, ...expenseData } = data;
-    const expense = await prisma.expense.create({ data: expenseData });
-    await prisma.auditLog.create({
-        data: {
-            action: 'CREATE_EXPENSE',
-            details: `تسجيل مصروف جديد: ${expense.title} بقيمة ${expense.amount} دج`,
-            userId: userId
+ipcMain.handle("print-barcode", async (event, arg) => {
+    const opts = typeof arg === 'string' ? { deviceName: arg } : (arg || {});
+    const deviceName = opts.deviceName ? String(opts.deviceName).trim() : '';
+    const copies = Math.max(1, Math.min(100, parseInt(opts.copies, 10) || 1));
+    const widthMm = parseFloat(opts.widthMm) || 40;
+    const heightMm = parseFloat(opts.heightMm) || 30;
+    const printOpts = {
+        silent: true,
+        printBackground: true,
+        color: false,
+        margins: { marginType: 'none' },
+        landscape: false,
+        copies,
+        header: '',
+        footer: '',
+        pageSize: {
+            width: Math.round(widthMm * 1000),
+            height: Math.round(heightMm * 1000)
         }
-    });
-    return expense;
-});
-ipcMain.handle("delete-expense", async (event, arg) => {
-    const id = typeof arg === 'object' ? arg.id : arg;
-    const userId = typeof arg === 'object' ? arg.userId : null;
-    const expense = await prisma.expense.findUnique({ where: { id } });
-    if (expense) {
-        await prisma.expense.delete({ where: { id } });
-        await prisma.auditLog.create({
-            data: {
-                action: 'DELETE_EXPENSE',
-                details: `حذف مصروف سابق: ${expense.title} (${expense.amount} دج)`,
-                userId: userId
-            }
-        });
+    };
+    if (deviceName) {
+        printOpts.deviceName = deviceName;
     }
-    return true;
+    return new Promise((resolve) => {
+        event.sender.print(printOpts, (success, failureReason) => {
+            resolve({ success, reason: failureReason });
+        });
+    });
 });
 
 // Audit Logs

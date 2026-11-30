@@ -7,7 +7,6 @@ import SuppliersView from './components/suppliers/SuppliersView';
 import ReportsView from './components/reports/ReportsView';
 import SalesView from './components/sales/SalesView';
 import SettingsView from './components/settings/SettingsView';
-import ExpensesView from './components/expenses/ExpensesView';
 import BarcodesView from './components/barcodes/BarcodesView';
 import AuditLogsView from './components/logs/AuditLogsView';
 import PrintTemplate from './components/pos/PrintTemplate';
@@ -35,7 +34,6 @@ export default function App() {
           <Route path="suppliers" element={<SuppliersView />} />
           <Route path="reports" element={<ReportsView />} />
           <Route path="sales" element={<SalesView />} />
-          <Route path="expenses" element={<ExpensesView />} />
           <Route path="barcodes" element={<BarcodesView />} />
           <Route path="logs" element={<AuditLogsView />} />
           <Route path="settings" element={<SettingsView />} />
