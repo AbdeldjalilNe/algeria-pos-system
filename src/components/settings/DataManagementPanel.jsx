@@ -21,6 +21,11 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} Mo`;
 }
 
+function cleanIpcError(err) {
+  const msg = String(err?.message || err || '');
+  return msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/i, '').trim() || msg;
+}
+
 export default function DataManagementPanel({
   autoBackupPath,
   setAutoBackupPath,
@@ -112,7 +117,7 @@ export default function DataManagementPanel({
         ),
       });
     } catch (err) {
-      setStatusBanner({ type: 'error', text: err.message });
+      setStatusBanner({ type: 'error', text: cleanIpcError(err) });
     } finally {
       setBusyAction('');
     }
@@ -144,7 +149,7 @@ export default function DataManagementPanel({
         ),
       });
     } catch (err) {
-      setStatusBanner({ type: 'error', text: err.message });
+      setStatusBanner({ type: 'error', text: cleanIpcError(err) });
       setBusyAction('');
     } finally {
       setRestoreTarget(null);
@@ -167,7 +172,7 @@ export default function DataManagementPanel({
         ),
       });
     } catch (err) {
-      setStatusBanner({ type: 'error', text: err.message });
+      setStatusBanner({ type: 'error', text: cleanIpcError(err) });
     } finally {
       setBusyAction('');
     }
@@ -195,7 +200,7 @@ export default function DataManagementPanel({
         ),
       });
     } catch (err) {
-      setStatusBanner({ type: 'error', text: err.message });
+      setStatusBanner({ type: 'error', text: cleanIpcError(err) });
     } finally {
       setBusyAction('');
     }

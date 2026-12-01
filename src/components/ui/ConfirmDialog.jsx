@@ -20,14 +20,17 @@ export default function ConfirmDialog({
   const [isChecked, setIsChecked] = React.useState(false);
   const [optionsState, setOptionsState] = React.useState({});
 
-  // Initialize options state when dialog opens
+  // Initialize checkbox & options state when dialog opens
   React.useEffect(() => {
-    if (isOpen && options.length > 0) {
-      const initial = {};
-      options.forEach(opt => {
-        initial[opt.id] = opt.defaultChecked ?? true;
-      });
-      setOptionsState(initial);
+    if (isOpen) {
+      setIsChecked(false);
+      if (options.length > 0) {
+        const initial = {};
+        options.forEach(opt => {
+          initial[opt.id] = opt.defaultChecked ?? true;
+        });
+        setOptionsState(initial);
+      }
     }
   }, [isOpen, options]);
 

@@ -33,7 +33,7 @@ export default function Sidebar() {
   const allowedItems = navItems.filter(item => item.roles.includes(user?.role));
 
   return (
-    <aside className="w-64 bg-white dark:bg-slate-900 border-r border-slate-100 dark:border-slate-800 flex flex-col h-screen no-print">
+    <aside className="w-64 bg-white dark:bg-slate-900 border-e border-slate-100 dark:border-slate-800 flex flex-col h-screen no-print">
       <div className="p-6">
         <h2 className="text-xl font-black text-brand-600 dark:text-brand-500 tracking-tighter flex items-center gap-2">
             <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0">

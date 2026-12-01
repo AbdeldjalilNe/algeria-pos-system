@@ -1,4 +1,4 @@
-import { Routes, Route } from 'react-router-dom';
+import { Routes, Route, Navigate } from 'react-router-dom';
 import AppLayout from './components/layout/AppLayout';
 import PosView from './components/pos/PosView';
 import InventoryView from './components/inventory/InventoryView';
@@ -22,6 +22,8 @@ export default function App() {
   // Check authentication
   if (!user) return <LoginView />;
 
+  const isAdmin = user.role === 'ADMIN';
+
   return (
     <>
       <PrintTemplate />
@@ -31,12 +33,13 @@ export default function App() {
           <Route index element={<PosView />} />
           <Route path="inventory" element={<InventoryView />} />
           <Route path="customers" element={<CustomersView />} />
-          <Route path="suppliers" element={<SuppliersView />} />
-          <Route path="reports" element={<ReportsView />} />
+          <Route path="suppliers" element={isAdmin ? <SuppliersView /> : <Navigate to="/" replace />} />
+          <Route path="reports" element={isAdmin ? <ReportsView /> : <Navigate to="/" replace />} />
           <Route path="sales" element={<SalesView />} />
           <Route path="barcodes" element={<BarcodesView />} />
-          <Route path="logs" element={<AuditLogsView />} />
-          <Route path="settings" element={<SettingsView />} />
+          <Route path="logs" element={isAdmin ? <AuditLogsView /> : <Navigate to="/" replace />} />
+          <Route path="settings" element={isAdmin ? <SettingsView /> : <Navigate to="/" replace />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
     </>

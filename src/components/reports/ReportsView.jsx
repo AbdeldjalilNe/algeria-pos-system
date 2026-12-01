@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { BarChart3, TrendingUp, DollarSign, Activity, Download } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useAppContext } from '../../context/AppProvider';
+import ProductThumb from '../ui/ProductThumb';
 import {
   BarChart,
   Bar,
@@ -242,13 +243,17 @@ export default function ReportsView() {
             <div className="space-y-4">
               {extendedStats.topProducts.map((p, idx) => (
                 <div key={idx} className="flex items-center justify-between p-3 bg-slate-50 dark:bg-slate-900 rounded-xl">
-                  <div className="flex items-center gap-3">
-                    <div className="w-8 h-8 rounded-full bg-brand-500/10 text-brand-500 flex items-center justify-center font-bold text-sm">
-                      {idx + 1}
-                    </div>
-                    <span className="font-medium text-slate-700 dark:text-slate-200">{p.name}</span>
+                  <div className="flex items-center gap-3 min-w-0">
+                    {p.product?.imagePath ? (
+                      <ProductThumb imagePath={p.product.imagePath} name={p.name} size="xs" />
+                    ) : (
+                      <div className="w-8 h-8 rounded-full bg-brand-500/10 text-brand-500 flex items-center justify-center font-bold text-sm shrink-0">
+                        {idx + 1}
+                      </div>
+                    )}
+                    <span className="font-medium text-slate-700 dark:text-slate-200 truncate">{p.name}</span>
                   </div>
-                  <span className="font-bold text-brand-600">
+                  <span className="font-bold text-brand-600 shrink-0">
                     {p.value} {tr('قطعة', 'unités', 'pcs')}
                   </span>
                 </div>

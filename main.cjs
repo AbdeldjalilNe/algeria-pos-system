@@ -40,15 +40,16 @@ const getAppIcon = () => {
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
     app.quit();
-} else {
-    app.on('second-instance', (event, commandLine, workingDirectory) => {
-        const windows = BrowserWindow.getAllWindows();
-        if (windows.length) {
-            if (windows[0].isMinimized()) windows[0].restore();
-            windows[0].focus();
-        }
-    });
+    process.exit(0);
 }
+
+app.on('second-instance', () => {
+    const windows = BrowserWindow.getAllWindows();
+    if (windows.length) {
+        if (windows[0].isMinimized()) windows[0].restore();
+        windows[0].focus();
+    }
+});
 
 // --- APP IDENTITY FOR ICON REFRESH ---
 app.setAppUserModelId('com.algeriapos.system');
@@ -139,9 +140,10 @@ async function seedAdmin() {
             const password = process.env.INITIAL_ADMIN_PASSWORD || "1234";
             await prisma.user.create({ data: { username, password, role: "ADMIN" } });
         }
-    } catch (err) {}
+    } catch (err) {
+        console.error("seedAdmin failed:", err);
+    }
 }
-seedAdmin();
 
 
 ipcMain.handle("login", async (event, { username, password }) => {
@@ -169,6 +171,7 @@ ipcMain.handle("update-user-password", async (event, { id, password }) => await 
 ipcMain.handle("delete-user", async (event, id) => {
     const adminCount = await prisma.user.count({ where: { role: 'ADMIN' } });
     const userToDelete = await prisma.user.findUnique({ where: { id } });
+    if (!userToDelete) return false;
     if (userToDelete.role === 'ADMIN' && adminCount <= 1) {
         throw new Error('Cannot delete the last admin');
     }
@@ -426,25 +429,39 @@ function registerImageProtocol() {
 }
 
 app.whenReady().then(async () => {
+    await seedAdmin();
     registerImageProtocol();
     createWindow();
     await restartAutoBackupDaemon();
     setTimeout(runScheduledBackup, 8000);
 });
 
-app.on("before-quit", async (event) => {
+app.on("before-quit", (event) => {
     if (quitBackupDone) return;
-    try {
-        const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
-        if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
-            event.preventDefault();
-            quitBackupDone = true;
-            await performAtomicBackup(settings.autoBackupPath).catch((e) => console.error("Quit backup failed:", e));
+    // Must call preventDefault() synchronously before any async work on Windows/Electron
+    event.preventDefault();
+    quitBackupDone = true;
+    if (backupTimer) {
+        clearInterval(backupTimer);
+        backupTimer = null;
+    }
+
+    (async () => {
+        try {
+            const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
+            if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
+                await Promise.race([
+                    performAtomicBackup(settings.autoBackupPath),
+                    new Promise((resolve) => setTimeout(resolve, 12000)),
+                ]);
+            }
+        } catch (e) {
+            console.error("Quit backup failed:", e);
+        } finally {
+            await prisma.$disconnect().catch(() => {});
             app.quit();
         }
-    } catch {
-        quitBackupDone = true;
-    }
+    })();
 });
 
 app.on("window-all-closed", () => { if (process.platform !== "darwin") app.quit(); });
@@ -727,11 +744,45 @@ ipcMain.handle("get-catalog-stats", async () => {
     };
 });
 
+// Dedicated timestamped safety snapshot before destructive catalog operations
+// (saved into history/ so it NEVER overwrites dzpos_latest.db or daily backups)
+async function createPreClearSafetySnapshot(targetFolder) {
+    if (!targetFolder || !fs.existsSync(targetFolder)) return null;
+    const historyDir = path.join(targetFolder, "history");
+    const backupImagesDir = path.join(targetFolder, "product-images");
+    fs.mkdirSync(historyDir, { recursive: true });
+    fs.mkdirSync(backupImagesDir, { recursive: true });
+
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const snapPath = path.join(historyDir, `dzpos_before_clear_${stamp}.db`);
+    const tmpPath = path.join(historyDir, `.dzpos_preclear_tmp_${Date.now()}.db`);
+    try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        await prisma.$executeRawUnsafe(`VACUUM INTO '${escapeSqlLiteral(tmpPath)}'`);
+        safeReplaceFile(tmpPath, snapPath);
+        syncImagesFolder(imagesDir, backupImagesDir);
+
+        // Keep at most 5 pre-clear safety snapshots so disk never fills up
+        const preClearFiles = fs
+            .readdirSync(historyDir)
+            .filter((name) => /^dzpos_before_clear_.*\.db$/i.test(name))
+            .sort()
+            .reverse();
+        for (const stale of preClearFiles.slice(5)) {
+            try { fs.unlinkSync(path.join(historyDir, stale)); } catch {}
+        }
+        return snapPath;
+    } catch (err) {
+        try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+        throw err;
+    }
+}
+
 ipcMain.handle("clear-unpriced-catalog", async (event, { userId } = {}) => {
-    // Safety backup if backup folder is configured
+    // Dedicated timestamped pre-clear safety snapshot (preserves dzpos_latest.db!)
     const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
     if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
-        await performAtomicBackup(settings.autoBackupPath).catch((e) => console.error("Pre-clear backup failed:", e));
+        await createPreClearSafetySnapshot(settings.autoBackupPath).catch((e) => console.error("Pre-clear backup failed:", e));
     }
 
     const beforeCount = await prisma.product.count();
@@ -758,7 +809,7 @@ ipcMain.handle("clear-unpriced-catalog", async (event, { userId } = {}) => {
 ipcMain.handle("clear-all-products", async (event, { force = false, userId } = {}) => {
     const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
     if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
-        await performAtomicBackup(settings.autoBackupPath).catch((e) => console.error("Pre-clear backup failed:", e));
+        await createPreClearSafetySnapshot(settings.autoBackupPath).catch((e) => console.error("Pre-clear backup failed:", e));
     }
 
     const beforeCount = await prisma.product.count();
@@ -867,6 +918,9 @@ ipcMain.handle("create-customer", async (event, data) => {
 ipcMain.handle("add-credit-transaction", async (event, data) => {
     if (data.type === 'PAYMENT') {
         const customer = await prisma.customer.findUnique({ where: { id: data.customerId }, include: { debts: true } });
+        if (!customer) {
+            throw new Error('Client introuvable / الزبون غير موجود');
+        }
         const currentDebt = customer.debts.reduce((sum, d) => d.type === 'DEBT' ? sum + d.amount : sum - d.amount, 0);
         if (data.amount > currentDebt) {
             throw new Error(`المبلغ المدفوع (${data.amount}) يتجاوز إجمالي الدين الحالي للزبون (${currentDebt})`);
@@ -1105,6 +1159,9 @@ ipcMain.handle("restore-backup", async (event, { filePath } = {}) => {
     if (!filePath || !fs.existsSync(filePath)) {
         throw new Error("Fichier de sauvegarde introuvable.");
     }
+    if (path.resolve(filePath) === path.resolve(dbPath)) {
+        throw new Error("Impossible de restaurer le fichier actif sur lui-même.");
+    }
 
     // 1. Validate SQLite magic header
     const headerBuf = Buffer.alloc(16);
@@ -1145,19 +1202,35 @@ ipcMain.handle("restore-backup", async (event, { filePath } = {}) => {
         console.error("Safety pre-restore snapshot warning:", e);
     }
 
-    // 4. Cleanly disconnect Prisma, remove stale WAL/SHM files, and copy restored DB
+    // 4. Stop auto-backup timer, disconnect Prisma, remove stale WAL/SHM files, and copy restored DB (Windows EBUSY-safe)
+    if (backupTimer) {
+        clearInterval(backupTimer);
+        backupTimer = null;
+    }
     await prisma.$disconnect();
-    for (const suffix of ["-wal", "-shm"]) {
-        const walFile = `${dbPath}${suffix}`;
-        if (fs.existsSync(walFile)) {
-            try {
-                fs.unlinkSync(walFile);
-            } catch {
-                // ignore
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    let copied = false;
+    let lastCopyErr = null;
+    for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+            for (const suffix of ["-wal", "-shm"]) {
+                const walFile = `${dbPath}${suffix}`;
+                if (fs.existsSync(walFile)) {
+                    fs.unlinkSync(walFile);
+                }
             }
+            fs.copyFileSync(filePath, dbPath);
+            copied = true;
+            break;
+        } catch (err) {
+            lastCopyErr = err;
+            await sleep(150);
         }
     }
-    fs.copyFileSync(filePath, dbPath);
+    if (!copied) {
+        throw lastCopyErr || new Error("Impossible de remplacer la base de données.");
+    }
 
     // 5. Restore accompanying product-images folder if present beside backup or parent of history/
     const backupDir = path.dirname(filePath);
@@ -1172,9 +1245,10 @@ ipcMain.handle("restore-backup", async (event, { filePath } = {}) => {
         }
     }
 
-    // 6. Cleanly relaunch so Prisma reconnects to the restored DB
+    // 6. Release single-instance lock BEFORE relaunch so Windows allows the new instance immediately
     quitBackupDone = true;
     setTimeout(() => {
+        app.releaseSingleInstanceLock();
         app.relaunch();
         app.exit(0);
     }, 300);

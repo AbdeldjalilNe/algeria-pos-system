@@ -27,6 +27,7 @@ export default function PosView() {
   const [catalogTotal, setCatalogTotal] = useState(0);
   const [searching, setSearching] = useState(false);
   const [isSubmittingSale, setIsSubmittingSale] = useState(false);
+  const submittingSaleRef = useRef(false);
 
   const [cart, setCart] = useState(() => {
     try {
@@ -308,7 +309,7 @@ export default function PosView() {
 
   const handleCreateSale = useCallback(
     async (paymentType = 'CASH') => {
-      if (cart.length === 0 || isSubmittingSale) return;
+      if (cart.length === 0 || submittingSaleRef.current) return;
 
       if (paymentType === 'CREDIT' && !selectedCustomerId) {
         setDialogConfig({
@@ -326,6 +327,7 @@ export default function PosView() {
       }
 
       if (window.electronAPI) {
+        submittingSaleRef.current = true;
         setIsSubmittingSale(true);
         try {
           const saleData = {
@@ -378,29 +380,72 @@ export default function PosView() {
             onConfirm: () => setDialogConfig({ isOpen: false }),
           });
         } finally {
+          submittingSaleRef.current = false;
           setIsSubmittingSale(false);
         }
       }
     },
-    [cart, isSubmittingSale, selectedCustomerId, user, total, printReceipt, parsedReceived, changeDue, loadSideData, t, tr]
+    [cart, selectedCustomerId, user, total, printReceipt, parsedReceived, changeDue, loadSideData, t, tr]
   );
 
-  // Keyboard shortcuts (NO loadSideData here so scanning stays 1ms!)
+  // Keyboard shortcuts + Global USB HID barcode wedge listener (works even if cashier clicked cart/buttons!)
+  const globalScanBufRef = useRef('');
+  const globalScanTsRef = useRef(0);
+
   useEffect(() => {
-    const handleKeyDown = (e) => {
-      if (pricePromptProduct) return;
+    const handleKeyDown = async (e) => {
+      if (pricePromptProduct || showQuickAddCustomer) return;
       if (e.key === 'F1') {
         e.preventDefault();
         if (cart.length > 0) handleCreateSale('CASH');
+        return;
       }
       if (e.key === 'F3') {
         e.preventDefault();
         if (cart.length > 0) handleCreateSale('CREDIT');
+        return;
       }
       if (e.key === 'F4') {
         e.preventDefault();
         setSearchTerm('');
         searchInputRef.current?.focus();
+        return;
+      }
+
+      // If focus is NOT inside an input/textarea/select, capture rapid USB HID barcode scans globally
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.ctrlKey || e.altKey || e.metaKey) return;
+
+      const now = Date.now();
+      if (now - globalScanTsRef.current > 250) {
+        globalScanBufRef.current = '';
+      }
+      globalScanTsRef.current = now;
+
+      if (e.key === 'Enter') {
+        const code = globalScanBufRef.current.trim();
+        globalScanBufRef.current = '';
+        if (code.length >= 4 && window.electronAPI?.getProductByBarcode) {
+          e.preventDefault();
+          const exactMatch = await window.electronAPI.getProductByBarcode(code);
+          if (exactMatch) {
+            addToCart(exactMatch);
+          } else {
+            showToast(
+              tr(
+                `الباركود "${code}" غير موجود`,
+                `Code-barres "${code}" introuvable`,
+                `Barcode "${code}" not found`
+              )
+            );
+          }
+        }
+        return;
+      }
+
+      if (e.key.length === 1) {
+        globalScanBufRef.current += e.key;
       }
     };
 
@@ -416,7 +461,7 @@ export default function PosView() {
       window.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, [cart.length, handleCreateSale, pricePromptProduct]);
+  }, [cart.length, handleCreateSale, pricePromptProduct, showQuickAddCustomer, addToCart, showToast, tr]);
 
   // Ultra-fast O(log N) barcode scan handler (<2ms on 42k products)
   const handleSearchKeyDown = async (e) => {
@@ -605,7 +650,7 @@ export default function PosView() {
                 <div className="relative flex-1">
                   <input
                     type="text"
-                    className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2 text-sm outline-none focus:border-brand-500"
+                    className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-3 pe-8 py-2 text-sm outline-none focus:border-brand-500"
                     placeholder={t('search_customer')}
                     value={customerSearchTerm}
                     onChange={(e) => {
@@ -688,7 +733,7 @@ export default function PosView() {
 
             <div className="w-full md:w-48 self-end">
               <button
-                disabled={cart.length === 0}
+                disabled={cart.length === 0 || isSubmittingSale}
                 onClick={() => handleCreateSale('CREDIT')}
                 className={`w-full py-4 px-2 rounded-2xl font-black flex items-center justify-center gap-2 transition-all active:scale-95 border-2 shadow-sm ${
                   cart.length === 0
@@ -859,7 +904,7 @@ export default function PosView() {
             </div>
 
             <button
-              disabled={cart.length === 0}
+              disabled={cart.length === 0 || isSubmittingSale}
               onClick={() => handleCreateSale('CASH')}
               className="w-full bg-brand-500 hover:bg-brand-600 disabled:bg-slate-200 dark:disabled:bg-slate-800 disabled:text-slate-400 dark:disabled:text-slate-600 text-white font-black py-4 rounded-2xl shadow-xl shadow-brand-500/20 transition-all flex items-center justify-center gap-3 active:scale-[0.98]"
             >

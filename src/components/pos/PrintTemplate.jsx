@@ -172,7 +172,7 @@ export default function PrintTemplate() {
               {items.map((item, idx) => (
                 <tr key={idx} className="border-b border-dashed border-black/20">
                   <td className="py-1.5 pe-2">
-                    <span className="block font-bold truncate max-w-[40mm]">
+                    <span className={`block font-bold truncate ${is80mm ? 'max-w-[40mm]' : 'max-w-[26mm]'}`}>
                       {item.product?.name || tr('منتج', 'Article', 'Product')}
                     </span>
                     <span className="text-[10px]">
