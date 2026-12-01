@@ -20,12 +20,13 @@ import ConfirmDialog from '../ui/ConfirmDialog';
 import ProductThumb from '../ui/ProductThumb';
 
 export default function PosView() {
-  const { t, tr, currency, storeSettings, validateAlgerianPhone } = useAppContext();
+  const { t, tr, currency, storeSettings, user, validateAlgerianPhone } = useAppContext();
   const [searchTerm, setSearchTerm] = useState('');
   const [searchResults, setSearchResults] = useState([]);
   const [searchTotal, setSearchTotal] = useState(0);
   const [catalogTotal, setCatalogTotal] = useState(0);
   const [searching, setSearching] = useState(false);
+  const [isSubmittingSale, setIsSubmittingSale] = useState(false);
 
   const [cart, setCart] = useState(() => {
     try {
@@ -307,7 +308,7 @@ export default function PosView() {
 
   const handleCreateSale = useCallback(
     async (paymentType = 'CASH') => {
-      if (cart.length === 0) return;
+      if (cart.length === 0 || isSubmittingSale) return;
 
       if (paymentType === 'CREDIT' && !selectedCustomerId) {
         setDialogConfig({
@@ -325,12 +326,14 @@ export default function PosView() {
       }
 
       if (window.electronAPI) {
+        setIsSubmittingSale(true);
         try {
           const saleData = {
             totalAmount: total,
             paidAmount: paymentType === 'CASH' ? total : 0,
             paymentType,
             customerId: selectedCustomerId ? parseInt(selectedCustomerId, 10) : null,
+            userId: user?.id || null,
             force: true,
             items: cart.map((item) => ({
               product: item.product,
@@ -374,10 +377,12 @@ export default function PosView() {
             type: 'DANGER',
             onConfirm: () => setDialogConfig({ isOpen: false }),
           });
+        } finally {
+          setIsSubmittingSale(false);
         }
       }
     },
-    [cart, selectedCustomerId, total, printReceipt, parsedReceived, changeDue, loadSideData, t, tr]
+    [cart, isSubmittingSale, selectedCustomerId, user, total, printReceipt, parsedReceived, changeDue, loadSideData, t, tr]
   );
 
   // Keyboard shortcuts (NO loadSideData here so scanning stays 1ms!)

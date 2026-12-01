@@ -62,6 +62,7 @@ const imagesDir = isDev
   ? path.join(__dirname, "prisma", "product-images")
   : path.join(app.getPath("userData"), "product-images");
 
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 fs.mkdirSync(imagesDir, { recursive: true });
 
 if (!isDev && !fs.existsSync(dbPath)) {
@@ -153,7 +154,17 @@ ipcMain.handle("login", async (event, { username, password }) => {
 });
 
 ipcMain.handle("get-users", async () => await prisma.user.findMany({ select: { id: true, username: true, role: true } }));
-ipcMain.handle("create-user", async (event, data) => await prisma.user.create({ data }));
+ipcMain.handle("create-user", async (event, data) => {
+    const username = (data?.username || '').trim();
+    if (!username || !data?.password) {
+        throw new Error('Nom d’utilisateur et mot de passe requis / اسم المستخدم وكلمة السر مطلوبان');
+    }
+    const existing = await prisma.user.findUnique({ where: { username } });
+    if (existing) {
+        throw new Error(`L’utilisateur « ${username} » existe déjà / اسم المستخدم موجود بالفعل`);
+    }
+    return await prisma.user.create({ data: { ...data, username } });
+});
 ipcMain.handle("update-user-password", async (event, { id, password }) => await prisma.user.update({ where: { id }, data: { password } }));
 ipcMain.handle("delete-user", async (event, id) => {
     const adminCount = await prisma.user.count({ where: { role: 'ADMIN' } });
@@ -271,6 +282,20 @@ function escapeSqlLiteral(val) {
     return String(val).replace(/'/g, "''");
 }
 
+function safeReplaceFile(src, dest) {
+    try {
+        fs.renameSync(src, dest);
+    } catch {
+        // Fallback for Windows NTFS / FAT32 USB drives where rename over an existing file can fail with EPERM/EXDEV
+        fs.copyFileSync(src, dest);
+        try {
+            fs.unlinkSync(src);
+        } catch {
+            // ignore temp cleanup failure
+        }
+    }
+}
+
 async function performAtomicBackup(targetFolder) {
     if (!targetFolder || !fs.existsSync(targetFolder)) {
         throw new Error("Backup folder does not exist");
@@ -291,7 +316,7 @@ async function performAtomicBackup(targetFolder) {
         await prisma.$executeRawUnsafe(`VACUUM INTO '${escapeSqlLiteral(tempFile)}'`);
 
         const latestPath = path.join(targetFolder, "dzpos_latest.db");
-        fs.renameSync(tempFile, latestPath);
+        safeReplaceFile(tempFile, latestPath);
 
         // Maintain rolling 7-day daily history
         const dateStr = new Date().toISOString().split("T")[0];
@@ -714,6 +739,7 @@ ipcMain.handle("clear-unpriced-catalog", async (event, { userId } = {}) => {
         `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem)`
     );
     await prisma.$executeRawUnsafe(`VACUUM`);
+    await prisma.$queryRawUnsafe(`PRAGMA wal_checkpoint(TRUNCATE);`);
     const remainingCount = await prisma.product.count();
     const deletedCount = Math.max(0, beforeCount - remainingCount);
 
@@ -762,6 +788,7 @@ ipcMain.handle("clear-all-products", async (event, { force = false, userId } = {
     }
 
     await prisma.$executeRawUnsafe(`VACUUM`);
+    await prisma.$queryRawUnsafe(`PRAGMA wal_checkpoint(TRUNCATE);`);
     const remainingCount = await prisma.product.count();
     const deletedCount = Math.max(0, beforeCount - remainingCount);
 
@@ -826,7 +853,13 @@ ipcMain.handle("get-used-customer-numbers", async () => (await prisma.customer.f
 ipcMain.handle("create-customer", async (event, data) => {
     const ALGERIAN_PHONE_REGEX = /^0[2-7]\d{7,8}$/;
     if (data.phone && !ALGERIAN_PHONE_REGEX.test(data.phone.replace(/\s/g, ''))) {
-        throw new Error('رقم الهاتف غير صحيح. يجب أن يتكون من 9 أرقام للثابت أو 10 أرقام للجوال ويبدأ بـ 02، 03، 04، 05، 06، أو 07.');
+        throw new Error('Numéro invalide (Mobile: 05/06/07, Fixe: 02/03/04) / رقم الهاتف غير صحيح');
+    }
+    if (data.customerNumber !== undefined && data.customerNumber !== null && !Number.isNaN(data.customerNumber)) {
+        const existingNum = await prisma.customer.findUnique({ where: { customerNumber: data.customerNumber } });
+        if (existingNum) {
+            throw new Error(`Le numéro client #${data.customerNumber} est déjà utilisé par ${existingNum.name} / رقم الزبون مستخدم بالفعل`);
+        }
     }
     return await prisma.customer.create({ data });
 });
@@ -882,10 +915,17 @@ ipcMain.handle("get-sales", async () => await prisma.sale.findMany({ include: { 
 
 // CREATE SALE — auto-registers credit debt when payment is CREDIT
 ipcMain.handle("create-sale", async (event, data) => {
+    if (!data?.items || data.items.length === 0) {
+        throw new Error("Panier vide / السلة فارغة");
+    }
     return await prisma.$transaction(async (tx) => {
         const sale = await tx.sale.create({
             data: {
-                totalAmount: data.totalAmount, paidAmount: data.paidAmount, paymentType: data.paymentType, customerId: data.customerId,
+                totalAmount: data.totalAmount,
+                paidAmount: data.paidAmount,
+                paymentType: data.paymentType,
+                customerId: data.customerId || null,
+                userId: data.userId || null,
                 items: { create: data.items.map(i => ({ productId: i.product.id, quantity: i.qty, unitPrice: i.product.sellingPrice, subtotal: i.qty * i.product.sellingPrice })) }
             },
             include: { items: { include: { product: true } }, customer: true }
@@ -1264,36 +1304,73 @@ ipcMain.handle("get-printers", async (event) => {
 
 ipcMain.handle("print-receipt", async (event, arg) => {
     const opts = typeof arg === 'string' ? { deviceName: arg } : (arg || {});
-    const deviceName = opts.deviceName ? String(opts.deviceName).trim() : '';
+    const requestedDevice = opts.deviceName ? String(opts.deviceName).trim() : '';
+
+    const printers = await event.sender.getPrintersAsync().catch(() => []);
+    if (!printers || printers.length === 0) {
+        return { success: false, reason: 'NO_PRINTERS' };
+    }
+
+    let resolvedDevice = requestedDevice;
+    if (resolvedDevice) {
+        const exists = printers.some((p) => p.name === resolvedDevice);
+        if (!exists) {
+            return { success: false, reason: 'PRINTER_NOT_FOUND', deviceName: resolvedDevice };
+        }
+    } else {
+        const def = printers.find((p) => p.isDefault) || printers[0];
+        resolvedDevice = def?.name || '';
+    }
+
+    const paperWidthMm = parseFloat(opts.paperWidthMm) === 58 ? 58 : 80;
     const printOpts = {
         silent: true,
         printBackground: true,
+        deviceName: resolvedDevice || undefined,
         color: false,
         margins: { marginType: 'none' },
         landscape: false,
         header: '',
         footer: '',
-        usePrinterDefaultPageSize: true
+        pageSize: {
+            width: Math.round(paperWidthMm * 1000),
+            height: 297000
+        }
     };
-    if (deviceName) {
-        printOpts.deviceName = deviceName;
-    }
     return new Promise((resolve) => {
         event.sender.print(printOpts, (success, failureReason) => {
-            resolve({ success, reason: failureReason });
+            resolve({ success, reason: failureReason || '', deviceName: resolvedDevice });
         });
     });
 });
 
 ipcMain.handle("print-barcode", async (event, arg) => {
     const opts = typeof arg === 'string' ? { deviceName: arg } : (arg || {});
-    const deviceName = opts.deviceName ? String(opts.deviceName).trim() : '';
+    const requestedDevice = opts.deviceName ? String(opts.deviceName).trim() : '';
+
+    const printers = await event.sender.getPrintersAsync().catch(() => []);
+    if (!printers || printers.length === 0) {
+        return { success: false, reason: 'NO_PRINTERS' };
+    }
+
+    let resolvedDevice = requestedDevice;
+    if (resolvedDevice) {
+        const exists = printers.some((p) => p.name === resolvedDevice);
+        if (!exists) {
+            return { success: false, reason: 'PRINTER_NOT_FOUND', deviceName: resolvedDevice };
+        }
+    } else {
+        const def = printers.find((p) => p.isDefault) || printers[0];
+        resolvedDevice = def?.name || '';
+    }
+
     const copies = Math.max(1, Math.min(100, parseInt(opts.copies, 10) || 1));
     const widthMm = parseFloat(opts.widthMm) || 40;
     const heightMm = parseFloat(opts.heightMm) || 30;
     const printOpts = {
         silent: true,
         printBackground: true,
+        deviceName: resolvedDevice || undefined,
         color: false,
         margins: { marginType: 'none' },
         landscape: false,
@@ -1305,12 +1382,9 @@ ipcMain.handle("print-barcode", async (event, arg) => {
             height: Math.round(heightMm * 1000)
         }
     };
-    if (deviceName) {
-        printOpts.deviceName = deviceName;
-    }
     return new Promise((resolve) => {
         event.sender.print(printOpts, (success, failureReason) => {
-            resolve({ success, reason: failureReason });
+            resolve({ success, reason: failureReason || '', deviceName: resolvedDevice });
         });
     });
 });

@@ -1,7 +1,8 @@
 generator client {
-  provider   = "prisma-client-js"
-  output     = "./client"
-  engineType = "library"
+  provider      = "prisma-client-js"
+  output        = "./client"
+  engineType    = "library"
+  binaryTargets = ["native", "windows"]
 }
 
 datasource db {

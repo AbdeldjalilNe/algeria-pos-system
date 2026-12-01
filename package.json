@@ -8,8 +8,10 @@
   "main": "main.cjs",
   "scripts": {
     "dev": "concurrently -k \"vite\" \"wait-on tcp:5173 && cross-env NODE_ENV=development electron .\"",
+    "prebuild": "node scripts/prepare-release-db.cjs",
     "build": "vite build && electron-builder",
-    "build:pro": "vite build && electron-builder --win dir",
+    "build:pro": "node scripts/prepare-release-db.cjs && vite build && electron-builder --win dir",
+    "diagnose": "node scripts/full-diagnose.cjs",
     "lint": "eslint .",
     "preview": "vite preview",
     "db:generate": "prisma generate",

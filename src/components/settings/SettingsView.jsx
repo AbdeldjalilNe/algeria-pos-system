@@ -156,6 +156,7 @@ export default function SettingsView() {
       new CustomEvent('trigger-print', {
         detail: {
           deviceName: receiptPrinter,
+          notifyOnSuccess: true,
           data: {
             id: 'TEST',
             createdAt: new Date().toISOString(),
