@@ -4,6 +4,7 @@ import { useAppContext } from '../../context/AppProvider';
 import AddProductModal from './AddProductModal';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import ProductThumb from '../ui/ProductThumb';
+import { normalizeScannedBarcode } from '../../utils/barcode';
 
 const PAGE_SIZE = 50;
 
@@ -31,7 +32,7 @@ export default function InventoryView() {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchTerm.trim());
+      setDebouncedSearch(normalizeScannedBarcode(searchTerm, { minLengthForSearch: 4 }));
       setPage(1);
     }, 150);
     return () => clearTimeout(timer);
@@ -88,8 +89,11 @@ export default function InventoryView() {
 
   const handleBarcodeEnter = async (e) => {
     if (e.key !== 'Enter') return;
-    const code = searchTerm.trim();
+    const code = normalizeScannedBarcode(searchTerm);
     if (!code || !window.electronAPI?.getProductByBarcode) return;
+    if (code !== searchTerm.trim()) {
+      setSearchTerm(code);
+    }
     const exact = await window.electronAPI.getProductByBarcode(code);
     if (exact && isAdmin) {
       setEditingProduct(exact);

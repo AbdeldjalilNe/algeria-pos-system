@@ -39,6 +39,16 @@ function escapeSql(v) {
   return String(v).replace(/'/g, "''");
 }
 
+const AZERTY_MAP = { '&': '1', 'é': '2', 'É': '2', '"': '3', "'": '4', '(': '5', '-': '6', '§': '6', 'è': '7', 'È': '7', '_': '8', '!': '8', 'ç': '9', 'Ç': '9', 'à': '0', 'À': '0' };
+function normalizeScannedBarcode(raw) {
+  let s = String(raw || '').replace(/[\r\n]+/g, '').trim();
+  s = s.replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x0660)).replace(/[\u06F0-\u06F9]/g, (c) => String(c.charCodeAt(0) - 0x06F0));
+  if (/^[0-9&éÉ"'(\-§èÈ_!çÇàÀ]+$/.test(s) && /[&éÉ"'(\-§èÈ_!çÇàÀ]/.test(s)) {
+    return [...s].map((ch) => AZERTY_MAP[ch] ?? ch).join('');
+  }
+  return s;
+}
+
 function syncDir(src, dest) {
   fs.mkdirSync(dest, { recursive: true });
   let count = 0;
@@ -94,6 +104,13 @@ async function main() {
     const scanMs = Date.now() - tScan;
     assert.ok(byBc, 'Primary barcode 6130640000727 not found');
     assert.ok(byRef && byRef.name.includes('CHIPS MAHBOUL'), 'Secondary ref EAN 6130336001823 not found');
+
+    // Verify French AZERTY & Arabic-Indic barcode normalization (and zero interference with French words)
+    assert.equal(normalizeScannedBarcode(`-&"à-'ààààèéè`), '6130640000727', 'AZERTY primary barcode normalization failed');
+    assert.equal(normalizeScannedBarcode(`-&"à""-àà&_é"`), '6130336001823', 'AZERTY secondary Ref EAN normalization failed');
+    assert.equal(normalizeScannedBarcode('٦١٣٠٦٤٠٠٠٠٧٢٧'), '6130640000727', 'Arabic-Indic digit normalization failed');
+    assert.equal(normalizeScannedBarcode('après-rasage'), 'après-rasage', 'French search term must NOT be altered');
+    assert.equal(normalizeScannedBarcode('café'), 'café', 'French accent word must NOT be altered');
 
     const tSearch = Date.now();
     const page1 = await prisma.product.findMany({

@@ -92,6 +92,52 @@ function safeRemoveImageFile(filename) {
     }
 }
 
+// Normalize barcode scans from USB HID scanners when Windows is set to French (AZERTY) or Arabic layouts
+const AZERTY_DIGIT_MAP = {
+    "&": "1",
+    "é": "2",
+    "É": "2",
+    "\"": "3",
+    "'": "4",
+    "(": "5",
+    "-": "6",
+    "§": "6",
+    "è": "7",
+    "È": "7",
+    "_": "8",
+    "!": "8",
+    "ç": "9",
+    "Ç": "9",
+    "à": "0",
+    "À": "0",
+};
+const PURE_AZERTY_BARCODE_RE = /^[0-9&éÉ"'(\-§èÈ_!çÇàÀ]+$/;
+const HAS_AZERTY_SYMBOL_RE = /[&éÉ"'(\-§èÈ_!çÇàÀ]/;
+
+function normalizeScannedBarcode(raw, minLengthForAzerty = 1) {
+    if (raw === null || raw === undefined) return "";
+    let str = String(raw).replace(/[\r\n]+/g, "").trim();
+    if (!str) return "";
+
+    str = str
+        .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+        .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06F0));
+
+    if (
+        str.length >= minLengthForAzerty &&
+        PURE_AZERTY_BARCODE_RE.test(str) &&
+        HAS_AZERTY_SYMBOL_RE.test(str)
+    ) {
+        let mapped = "";
+        for (const ch of str) {
+            mapped += AZERTY_DIGIT_MAP[ch] ?? ch;
+        }
+        return mapped;
+    }
+
+    return str;
+}
+
 async function runMigrations() {
     try {
         await prisma.$queryRawUnsafe(`PRAGMA journal_mode = WAL;`);
@@ -476,7 +522,7 @@ ipcMain.handle("get-products", async () => {
 
 // Scaled product query for 42,000+ Algerian catalog articles
 ipcMain.handle("get-products-paginated", async (event, params = {}) => {
-    const rawSearch = (params.search || '').trim();
+    const rawSearch = normalizeScannedBarcode(params.search || '', 4);
     const page = Math.max(1, parseInt(params.page, 10) || 1);
     const pageSize = Math.min(100, Math.max(10, parseInt(params.pageSize, 10) || 50));
     const filter = params.filter || 'all'; // 'all' | 'priced' | 'in_stock' | 'low_stock'
@@ -577,13 +623,19 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
     };
 });
 
-// O(log N) exact barcode scan lookup (matches Code Barre OR secondary Référence EAN)
+// O(log N) exact barcode scan lookup (matches Code Barre OR secondary Référence EAN; AZERTY + Arabic-digit safe)
 ipcMain.handle("get-product-by-barcode", async (event, rawCode) => {
-    const code = (rawCode || '').trim();
-    if (!code) return null;
-    const byBarcode = await prisma.product.findUnique({ where: { barcode: code } });
-    if (byBarcode) return byBarcode;
-    return await prisma.product.findFirst({ where: { description: code } });
+    const raw = (rawCode || '').trim();
+    if (!raw) return null;
+    const normalized = normalizeScannedBarcode(raw, 1);
+    const candidates = normalized && normalized !== raw ? [normalized, raw] : [raw];
+    for (const code of candidates) {
+        const byBarcode = await prisma.product.findUnique({ where: { barcode: code } });
+        if (byBarcode) return byBarcode;
+        const byRef = await prisma.product.findFirst({ where: { description: code } });
+        if (byRef) return byRef;
+    }
+    return null;
 });
 
 // Fast low-stock alert query (active priced items only, never scans/returns all 42k catalog items)
@@ -612,7 +664,7 @@ ipcMain.handle("get-categories", async () => await prisma.category.findMany());
 // either updates cleanly when updateIfExists=true or returns structured { duplicate: true, existing }.
 ipcMain.handle("create-product", async (event, rawData) => {
     const { updateIfExists, ...data } = rawData || {};
-    const cleanBarcode = data.barcode ? String(data.barcode).trim() : null;
+    const cleanBarcode = data.barcode ? (normalizeScannedBarcode(data.barcode, 1) || null) : null;
     const payload = { ...data, barcode: cleanBarcode };
 
     if (cleanBarcode) {
@@ -650,7 +702,7 @@ ipcMain.handle("update-product", async (event, { id, ...data }) => {
 
     const payload = { ...data };
     if (payload.barcode !== undefined) {
-        payload.barcode = payload.barcode ? String(payload.barcode).trim() : null;
+        payload.barcode = payload.barcode ? (normalizeScannedBarcode(payload.barcode, 1) || null) : null;
         if (payload.barcode && payload.barcode !== existing.barcode) {
             const clash = await prisma.product.findUnique({ where: { barcode: payload.barcode } });
             if (clash && clash.id !== id) {

@@ -18,6 +18,7 @@ import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import ProductThumb from '../ui/ProductThumb';
+import { normalizeScannedBarcode } from '../../utils/barcode';
 
 export default function PosView() {
   const { t, tr, currency, storeSettings, user, validateAlgerianPhone } = useAppContext();
@@ -112,9 +113,9 @@ export default function PosView() {
     }
   }, [loadSideData]);
 
-  // Debounced SQLite search for searchTerm (top 40 matches in ~3ms)
+  // Debounced SQLite search for searchTerm (top 40 matches in ~3ms; AZERTY & Arabic-digit safe)
   useEffect(() => {
-    const q = searchTerm.trim();
+    const q = normalizeScannedBarcode(searchTerm, { minLengthForSearch: 4 });
     if (!q) {
       setSearchResults([]);
       setSearchTotal(0);
@@ -424,7 +425,7 @@ export default function PosView() {
       globalScanTsRef.current = now;
 
       if (e.key === 'Enter') {
-        const code = globalScanBufRef.current.trim();
+        const code = normalizeScannedBarcode(globalScanBufRef.current);
         globalScanBufRef.current = '';
         if (code.length >= 4 && window.electronAPI?.getProductByBarcode) {
           e.preventDefault();
@@ -444,7 +445,11 @@ export default function PosView() {
         return;
       }
 
-      if (e.key.length === 1) {
+      // Extract physical Digit0-9 / Numpad0-9 directly (works even on AZERTY/Arabic Windows layouts)
+      const digitMatch = !e.shiftKey && e.code ? /^(?:Digit|Numpad)([0-9])$/.exec(e.code) : null;
+      if (digitMatch) {
+        globalScanBufRef.current += digitMatch[1];
+      } else if (e.key.length === 1) {
         globalScanBufRef.current += e.key;
       }
     };
@@ -463,10 +468,10 @@ export default function PosView() {
     };
   }, [cart.length, handleCreateSale, pricePromptProduct, showQuickAddCustomer, addToCart, showToast, tr]);
 
-  // Ultra-fast O(log N) barcode scan handler (<2ms on 42k products)
+  // Ultra-fast O(log N) barcode scan handler (<2ms on 42k products; AZERTY & Arabic-digit safe)
   const handleSearchKeyDown = async (e) => {
     if (e.key !== 'Enter') return;
-    const code = searchTerm.trim();
+    const code = normalizeScannedBarcode(searchTerm);
     if (!code) return;
     e.preventDefault();
 

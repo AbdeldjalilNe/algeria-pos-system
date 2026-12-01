@@ -3,6 +3,7 @@ import { ImagePlus, Trash2, CheckCircle2, RotateCcw } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
+import { normalizeScannedBarcode } from '../../utils/barcode';
 
 export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct }) {
   const { t, tr, currency } = useAppContext();
@@ -68,10 +69,13 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
     setTimeout(() => sellingPriceRef.current?.focus(), 60);
   };
 
-  // Automatic 1ms barcode check when adding a new product
+  // Automatic 1ms barcode check when adding a new product (AZERTY & Arabic-digit safe)
   const checkExistingBarcode = async (rawCode) => {
+    const code = normalizeScannedBarcode(rawCode);
+    if (code && code !== (rawCode || '').trim()) {
+      setFormData((prev) => ({ ...prev, barcode: code }));
+    }
     if (editingProduct) return null;
-    const code = (rawCode || '').trim();
     if (code.length < 3 || !window.electronAPI?.getProductByBarcode) return null;
     try {
       const found = await window.electronAPI.getProductByBarcode(code);
@@ -149,9 +153,10 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
   const handleSubmit = async (e) => {
     if (e) e.preventDefault();
     setErrorMsg('');
+    const normalizedBarcode = normalizeScannedBarcode(formData.barcode);
     const data = {
       name: formData.name.trim(),
-      barcode: formData.barcode.trim() || null,
+      barcode: normalizedBarcode || null,
       costPrice: parseFloat(formData.costPrice) || 0,
       sellingPrice: parseFloat(formData.sellingPrice) || 0,
       stock: parseFloat(formData.stock) || 0,
@@ -341,7 +346,11 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
               handleChange(e);
             }}
             onBlur={() => {
-              if (!editingProduct && !matchedExisting) checkExistingBarcode(formData.barcode);
+              const cleaned = normalizeScannedBarcode(formData.barcode);
+              if (cleaned && cleaned !== formData.barcode.trim()) {
+                setFormData((prev) => ({ ...prev, barcode: cleaned }));
+              }
+              if (!editingProduct && !matchedExisting) checkExistingBarcode(cleaned);
             }}
             onKeyDown={async (e) => {
               if (e.key === 'Enter') {

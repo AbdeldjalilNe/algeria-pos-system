@@ -3,6 +3,7 @@ import { Barcode, Search, Printer, ChevronLeft, ChevronRight } from 'lucide-reac
 import { useAppContext } from '../../context/AppProvider';
 import ReactBarcode from 'react-barcode';
 import ProductThumb from '../ui/ProductThumb';
+import { normalizeScannedBarcode } from '../../utils/barcode';
 
 const PAGE_SIZE = 40;
 
@@ -20,7 +21,7 @@ export default function BarcodesView() {
 
   useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchTerm.trim());
+      setDebouncedSearch(normalizeScannedBarcode(searchTerm, { minLengthForSearch: 4 }));
       setPage(1);
     }, 150);
     return () => clearTimeout(timer);
