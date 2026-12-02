@@ -102,19 +102,80 @@ export default function InventoryView() {
   };
 
   const confirmDelete = async (isForced) => {
-    if (confirmConfig.productId && window.electronAPI) {
-      try {
-        await window.electronAPI.deleteProduct({ id: confirmConfig.productId, force: isForced, userId: user.id });
-        loadProducts();
-      } catch (err) {
+    const targetId = confirmConfig.productId;
+    if (!targetId || !window.electronAPI) return;
+    try {
+      const res = await window.electronAPI.deleteProduct({
+        id: targetId,
+        force: !!isForced,
+        userId: user.id,
+      });
+
+      if (res && res.requiresForce) {
+        setDialogConfig({
+          isOpen: true,
+          title: tr('المنتج مرتبط بمبيعات سابقة', 'Article lié à des ventes', 'Product Linked to Past Sales'),
+          message: tr(
+            `المنتج "${res.productName || ''}" مرتبط بـ ${res.linkedSalesCount || 1} عملية بيع. هل تريد تأكيد الحذف القسري؟ (سيبقى سجل المبيعات والأرباح محفوظاً بدقة)`,
+            `L’article « ${res.productName || ''} » est lié à ${res.linkedSalesCount || 1} vente(s). Confirmer la suppression forcée ? (L’historique des ventes et bénéfices reste intact)`,
+            `Product "${res.productName || ''}" is linked to ${res.linkedSalesCount || 1} sale record(s). Confirm Force Delete? (Historical sales and profits remain intact)`
+          ),
+          confirmText: tr('حذف قسري', 'Supprimer de force', 'Force Delete'),
+          type: 'DANGER',
+          onConfirm: async () => {
+            try {
+              const forcedRes = await window.electronAPI.deleteProduct({
+                id: targetId,
+                force: true,
+                userId: user.id,
+              });
+              if (forcedRes && forcedRes.success === false) {
+                setDialogConfig({
+                  isOpen: true,
+                  title: t('error'),
+                  message: forcedRes.message || tr('فشل الحذف القسري', 'Échec de la suppression forcée', 'Force delete failed'),
+                  type: 'DANGER',
+                  onConfirm: null,
+                });
+                return;
+              }
+              loadProducts();
+              window.dispatchEvent(new CustomEvent('sales-updated'));
+            } catch (forceErr) {
+              setDialogConfig({
+                isOpen: true,
+                title: t('error'),
+                message: forceErr.message,
+                type: 'DANGER',
+                onConfirm: null,
+              });
+            }
+          },
+        });
+        return;
+      }
+
+      if (res && res.success === false) {
         setDialogConfig({
           isOpen: true,
           title: t('error'),
-          message: err.message,
+          message: res.message || tr('فشل حذف المنتج', 'Échec de la suppression', 'Failed to delete product'),
           type: 'DANGER',
-          onConfirm: () => setDialogConfig({ isOpen: false }),
+          onConfirm: null,
         });
+        return;
       }
+
+      loadProducts();
+      window.dispatchEvent(new CustomEvent('sales-updated'));
+    } catch (err) {
+      setDialogConfig({
+        isOpen: true,
+        title: t('error'),
+        message: err.message,
+        type: 'DANGER',
+        onConfirm: null,
+      });
     }
   };
 
@@ -353,6 +414,7 @@ export default function InventoryView() {
         onConfirm={dialogConfig.onConfirm}
         title={dialogConfig.title}
         message={dialogConfig.message}
+        confirmText={dialogConfig.confirmText}
         type={dialogConfig.type}
       />
     </div>

@@ -20,6 +20,17 @@ import ConfirmDialog from '../ui/ConfirmDialog';
 import ProductThumb from '../ui/ProductThumb';
 import { normalizeScannedBarcode } from '../../utils/barcode';
 
+const ARABIC_INDIC_DIGIT_RE = /[\u0660-\u0669\u06F0-\u06F9]/;
+const STRICT_ASCII_DIGITS_RE = /^[0-9]*$/;
+const SINGLE_ASCII_DIGIT_RE = /^[0-9]$/;
+const MAX_CART_QTY = 99999;
+
+function roundMoney(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
 export default function PosView() {
   const { t, tr, currency, storeSettings, user, validateAlgerianPhone } = useAppContext();
   const [searchTerm, setSearchTerm] = useState('');
@@ -56,8 +67,15 @@ export default function PosView() {
   // UI States
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
   const [showQuickAddCustomer, setShowQuickAddCustomer] = useState(false);
+  const [showCreditModal, setShowCreditModal] = useState(false);
+  const [creditModalTab, setCreditModalTab] = useState('existing'); // 'existing' | 'new'
+  const [creditModalSearch, setCreditModalSearch] = useState('');
+  const [creditModalSelectedId, setCreditModalSelectedId] = useState('');
+  const [creditModalError, setCreditModalError] = useState('');
   const [printReceipt, setPrintReceipt] = useState(true);
   const [scanToast, setScanToast] = useState('');
+  const [qtyDrafts, setQtyDrafts] = useState({});
+  const [lastScannedProductId, setLastScannedProductId] = useState(null);
 
   const [newCustomerName, setNewCustomerName] = useState('');
   const [newCustomerPhone, setNewCustomerPhone] = useState('');
@@ -67,6 +85,8 @@ export default function PosView() {
   const searchInputRef = useRef(null);
   const quickPriceInputRef = useRef(null);
   const customerDropdownRef = useRef(null);
+  const qtyInputRefs = useRef({});
+  const creditSearchInputRef = useRef(null);
 
   useEffect(() => {
     localStorage.setItem('pos_cart', JSON.stringify(cart));
@@ -165,6 +185,23 @@ export default function PosView() {
       });
   }, [customers, customerSearchTerm]);
 
+  const filteredCreditModalCustomers = useMemo(() => {
+    const q = creditModalSearch.trim().toLowerCase();
+    return customers
+      .filter(
+        (c) =>
+          !q ||
+          c.name.toLowerCase().includes(q) ||
+          (c.phone && c.phone.includes(q)) ||
+          (c.customerNumber && c.customerNumber.toString() === q)
+      )
+      .sort((a, b) => {
+        if (a.customerNumber?.toString() === q) return -1;
+        if (b.customerNumber?.toString() === q) return 1;
+        return b.totalDebt - a.totalDebt;
+      });
+  }, [customers, creditModalSearch]);
+
   const selectedCustomer = customers.find((c) => c.id === parseInt(selectedCustomerId, 10));
 
   const handleQuickAddCustomer = async (e) => {
@@ -207,16 +244,64 @@ export default function PosView() {
   };
 
   const pushProductToCart = useCallback((product) => {
+    setLastScannedProductId(product.id);
+    setQtyDrafts((prev) => {
+      if (!(product.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[product.id];
+      return next;
+    });
     setCart((prev) => {
       const existing = prev.find((item) => item.product.id === product.id);
       if (existing) {
         return prev.map((item) =>
-          item.product.id === product.id ? { ...item, product, qty: item.qty + 1 } : item
+          item.product.id === product.id
+            ? { ...item, product, qty: Math.min(MAX_CART_QTY, item.qty + 1) }
+            : item
         );
       }
       return [...prev, { product, qty: 1 }];
     });
   }, []);
+
+  const setCartItemQty = useCallback((productId, nextQty) => {
+    const clamped = Math.max(1, Math.min(MAX_CART_QTY, Math.floor(nextQty)));
+    setCart((prev) =>
+      prev.map((item) => (item.product.id === productId ? { ...item, qty: clamped } : item))
+    );
+  }, []);
+
+  const warnAsciiDigitsOnly = useCallback(() => {
+    showToast(
+      tr(
+        'الكمية تقبل الأرقام الغربية فقط (0-9) — الأرقام العربية غير مسموحة',
+        'Utilisez uniquement les chiffres occidentaux (0-9) pour la quantité',
+        'Quantity accepts Western ASCII digits (0-9) only'
+      )
+    );
+  }, [showToast, tr]);
+
+  const commitQtyDraft = useCallback(
+    (productId, fallbackQty) => {
+      const draft = qtyDrafts[productId];
+      if (draft !== undefined) {
+        if (STRICT_ASCII_DIGITS_RE.test(draft) && draft.length > 0) {
+          const parsed = parseInt(draft, 10);
+          if (Number.isInteger(parsed) && parsed >= 1) {
+            setCartItemQty(productId, parsed);
+          } else {
+            setCartItemQty(productId, fallbackQty);
+          }
+        }
+        setQtyDrafts((prev) => {
+          const next = { ...prev };
+          delete next[productId];
+          return next;
+        });
+      }
+    },
+    [qtyDrafts, setCartItemQty]
+  );
 
   const addToCart = useCallback(
     (product) => {
@@ -294,36 +379,48 @@ export default function PosView() {
   };
 
   const removeFromCart = (productId) => {
+    setQtyDrafts((prev) => {
+      if (!(productId in prev)) return prev;
+      const next = { ...prev };
+      delete next[productId];
+      return next;
+    });
     setCart((prev) => prev.filter((item) => item.product.id !== productId));
   };
 
   const calculateTotal = useCallback(() => {
-    const subtotal = cart.reduce((acc, item) => acc + item.product.sellingPrice * item.qty, 0);
-    const tax = storeSettings.enableTva ? (subtotal * storeSettings.tva) / 100 : 0;
-    const total = subtotal + tax;
+    const subtotal = roundMoney(
+      cart.reduce((acc, item) => acc + roundMoney(Number(item.product.sellingPrice || 0) * Number(item.qty || 0)), 0)
+    );
+    const tax = storeSettings.enableTva && Number(storeSettings.tva) > 0
+      ? roundMoney((subtotal * Number(storeSettings.tva)) / 100)
+      : 0;
+    const total = roundMoney(subtotal + tax);
     return { subtotal, tax, total };
   }, [cart, storeSettings]);
 
   const { total } = calculateTotal();
   const parsedReceived = parseFloat(receivedCash);
-  const changeDue = Number.isFinite(parsedReceived) && parsedReceived >= total ? parsedReceived - total : null;
+  const changeDue =
+    Number.isFinite(parsedReceived) && parsedReceived >= total ? roundMoney(parsedReceived - total) : null;
+
+  const openCreditCheckoutModal = useCallback(() => {
+    setCreditModalError('');
+    setCreditModalSearch(customerSearchTerm.trim());
+    setCreditModalSelectedId(selectedCustomerId || '');
+    setCreditModalTab('existing');
+    setShowCreditModal(true);
+    setTimeout(() => creditSearchInputRef.current?.focus(), 60);
+  }, [customerSearchTerm, selectedCustomerId]);
 
   const handleCreateSale = useCallback(
-    async (paymentType = 'CASH') => {
+    async (paymentType = 'CASH', overrideCustomerId = null) => {
       if (cart.length === 0 || submittingSaleRef.current) return;
 
-      if (paymentType === 'CREDIT' && !selectedCustomerId) {
-        setDialogConfig({
-          isOpen: true,
-          title: t('error'),
-          message: tr(
-            'يرجى اختيار زبون لعملية الكريدي',
-            'Veuillez sélectionner un client pour le crédit',
-            'Please select a customer for credit payment'
-          ),
-          type: 'DANGER',
-          onConfirm: () => setDialogConfig({ isOpen: false }),
-        });
+      const resolvedCustomerId = overrideCustomerId || selectedCustomerId;
+
+      if (paymentType === 'CREDIT' && !resolvedCustomerId) {
+        openCreditCheckoutModal();
         return;
       }
 
@@ -335,12 +432,12 @@ export default function PosView() {
             totalAmount: total,
             paidAmount: paymentType === 'CASH' ? total : 0,
             paymentType,
-            customerId: selectedCustomerId ? parseInt(selectedCustomerId, 10) : null,
+            customerId: resolvedCustomerId ? parseInt(resolvedCustomerId, 10) : null,
             userId: user?.id || null,
             force: true,
             items: cart.map((item) => ({
               product: item.product,
-              qty: item.qty,
+              qty: Math.max(1, Math.floor(Number(item.qty) || 1)),
             })),
           };
 
@@ -364,13 +461,17 @@ export default function PosView() {
           }
 
           setCart([]);
+          setQtyDrafts({});
+          setLastScannedProductId(null);
           setSearchTerm('');
           setReceivedCash('');
           setSelectedCustomerId('');
           setCustomerSearchTerm('');
+          setShowCreditModal(false);
           localStorage.removeItem('pos_cart');
           localStorage.removeItem('pos_customer');
           loadSideData();
+          window.dispatchEvent(new CustomEvent('sales-updated'));
           setTimeout(() => searchInputRef.current?.focus(), 100);
         } catch (err) {
           setDialogConfig({
@@ -386,8 +487,65 @@ export default function PosView() {
         }
       }
     },
-    [cart, selectedCustomerId, user, total, printReceipt, parsedReceived, changeDue, loadSideData, t, tr]
+    [
+      cart,
+      selectedCustomerId,
+      openCreditCheckoutModal,
+      user,
+      total,
+      printReceipt,
+      parsedReceived,
+      changeDue,
+      loadSideData,
+      t,
+    ]
   );
+
+  const handleConfirmCreditModal = async (e) => {
+    if (e) e.preventDefault();
+    setCreditModalError('');
+
+    if (creditModalTab === 'new') {
+      const cleanName = newCustomerName.trim();
+      if (!cleanName) {
+        setCreditModalError(tr('يرجى إدخال اسم الزبون', 'Veuillez saisir le nom du client', 'Please enter customer name'));
+        return;
+      }
+      if (newCustomerPhone && !validateAlgerianPhone(newCustomerPhone)) {
+        setCreditModalError(t('invalid_phone'));
+        return;
+      }
+      if (!window.electronAPI) return;
+      try {
+        const created = await window.electronAPI.createCustomer({
+          name: cleanName,
+          phone: newCustomerPhone.trim() || null,
+          customerNumber: parseInt(newCustomerNumber, 10) || undefined,
+        });
+        setNewCustomerName('');
+        setNewCustomerPhone('');
+        setNewCustomerNumber('');
+        setSelectedCustomerId(created.id.toString());
+        setCustomerSearchTerm(created.name);
+        await handleCreateSale('CREDIT', created.id.toString());
+      } catch (err) {
+        setCreditModalError(err.message);
+      }
+      return;
+    }
+
+    if (!creditModalSelectedId) {
+      setCreditModalError(
+        tr('يرجى اختيار زبون أو إنشاء زبون جديد', 'Sélectionnez un client ou créez-en un nouveau', 'Select a customer or create a new one')
+      );
+      return;
+    }
+
+    const picked = customers.find((c) => c.id.toString() === creditModalSelectedId);
+    setSelectedCustomerId(creditModalSelectedId);
+    if (picked) setCustomerSearchTerm(picked.name);
+    await handleCreateSale('CREDIT', creditModalSelectedId);
+  };
 
   // Keyboard shortcuts + Global USB HID barcode wedge listener (works even if cashier clicked cart/buttons!)
   const globalScanBufRef = useRef('');
@@ -395,10 +553,25 @@ export default function PosView() {
 
   useEffect(() => {
     const handleKeyDown = async (e) => {
-      if (pricePromptProduct || showQuickAddCustomer) return;
+      if (pricePromptProduct || showQuickAddCustomer || showCreditModal) return;
       if (e.key === 'F1') {
         e.preventDefault();
         if (cart.length > 0) handleCreateSale('CASH');
+        return;
+      }
+      if (e.key === 'F2') {
+        if (cart.length > 0) {
+          e.preventDefault();
+          const targetId =
+            cart.some((i) => i.product.id === lastScannedProductId)
+              ? lastScannedProductId
+              : cart[cart.length - 1].product.id;
+          const inputEl = qtyInputRefs.current[targetId];
+          if (inputEl) {
+            inputEl.focus();
+            inputEl.select();
+          }
+        }
         return;
       }
       if (e.key === 'F3') {
@@ -413,9 +586,18 @@ export default function PosView() {
         return;
       }
 
-      // If focus is NOT inside an input/textarea/select, capture rapid USB HID barcode scans globally
+      // If focus is inside ANY input/textarea/select (including cart quantity inputs),
+      // NEVER let the global HID barcode wedge listener intercept or swallow keystrokes!
       const tag = document.activeElement?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        e.target?.closest?.('input, textarea, select')
+      ) {
+        globalScanBufRef.current = '';
+        return;
+      }
       if (e.ctrlKey || e.altKey || e.metaKey) return;
 
       const now = Date.now();
@@ -466,7 +648,17 @@ export default function PosView() {
       window.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, [cart.length, handleCreateSale, pricePromptProduct, showQuickAddCustomer, addToCart, showToast, tr]);
+  }, [
+    cart,
+    lastScannedProductId,
+    handleCreateSale,
+    pricePromptProduct,
+    showQuickAddCustomer,
+    showCreditModal,
+    addToCart,
+    showToast,
+    tr,
+  ]);
 
   // Ultra-fast O(log N) barcode scan handler (<2ms on 42k products; AZERTY & Arabic-digit safe)
   const handleSearchKeyDown = async (e) => {
@@ -695,19 +887,19 @@ export default function PosView() {
                           </div>
                         </button>
                       ))}
-                      {filteredCustomers.length === 0 && (
-                        <div className="p-3 text-center">
-                          <button
-                            onClick={() => {
-                              setShowQuickAddCustomer(true);
-                              setShowCustomerDropdown(false);
-                            }}
-                            className="text-xs text-brand-500 font-bold"
-                          >
-                            + {t('new_customer')}
-                          </button>
-                        </div>
-                      )}
+                      <div className="p-2 border-t border-slate-100 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/50 text-center">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (customerSearchTerm.trim()) setNewCustomerName(customerSearchTerm.trim());
+                            setShowQuickAddCustomer(true);
+                            setShowCustomerDropdown(false);
+                          }}
+                          className="w-full py-1.5 text-xs text-brand-600 dark:text-brand-400 hover:bg-brand-50 dark:hover:bg-brand-500/10 rounded-lg font-bold transition-colors"
+                        >
+                          + {t('new_customer')}
+                        </button>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -766,6 +958,8 @@ export default function PosView() {
               <button
                 onClick={() => {
                   setCart([]);
+                  setQtyDrafts({});
+                  setLastScannedProductId(null);
                   setReceivedCash('');
                 }}
                 className="text-xs text-red-500 hover:text-red-700 font-bold flex items-center gap-1 transition-colors"
@@ -788,23 +982,130 @@ export default function PosView() {
                     {item.product.name}
                   </h5>
                   <div className="flex items-center gap-3">
-                    <div className="flex border border-slate-200 dark:border-slate-600 rounded-xl overflow-hidden bg-white dark:bg-slate-800 shadow-sm">
+                    <div className="flex border border-slate-200 dark:border-slate-600 rounded-xl overflow-hidden bg-white dark:bg-slate-800 shadow-sm focus-within:border-brand-500 focus-within:ring-2 focus-within:ring-brand-500/20 transition-all">
                       <button
-                        onClick={() =>
-                          item.qty > 1
-                            ? setCart((prev) =>
-                                prev.map((i) => (i.product.id === item.product.id ? { ...i, qty: i.qty - 1 } : i))
-                              )
-                            : removeFromCart(item.product.id)
-                        }
+                        type="button"
+                        onClick={() => {
+                          setQtyDrafts((prev) => {
+                            if (!(item.product.id in prev)) return prev;
+                            const next = { ...prev };
+                            delete next[item.product.id];
+                            return next;
+                          });
+                          if (item.qty > 1) {
+                            setCartItemQty(item.product.id, item.qty - 1);
+                          } else {
+                            removeFromCart(item.product.id);
+                          }
+                        }}
                         className="w-8 h-8 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 transition-colors font-bold"
                       >
                         -
                       </button>
-                      <span className="w-10 h-8 flex items-center justify-center text-sm font-black border-x border-slate-200 dark:border-slate-600 dark:text-white">
-                        {item.qty}
-                      </span>
+                      <input
+                        ref={(el) => {
+                          if (el) qtyInputRefs.current[item.product.id] = el;
+                          else delete qtyInputRefs.current[item.product.id];
+                        }}
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={5}
+                        aria-label={`${t('stock_qty')} — ${item.product.name}`}
+                        title={tr(
+                          'اكتب الكمية بالأرقام الغربية (0-9) واضغط Enter (اختصار F2)',
+                          'Saisissez la quantité (chiffres 0-9 uniquement) puis Entrée (F2)',
+                          'Type quantity (ASCII 0-9 only) and press Enter (F2)'
+                        )}
+                        value={qtyDrafts[item.product.id] !== undefined ? qtyDrafts[item.product.id] : String(item.qty)}
+                        onFocus={(e) => {
+                          globalScanBufRef.current = '';
+                          setLastScannedProductId(item.product.id);
+                          setQtyDrafts((prev) => ({ ...prev, [item.product.id]: String(item.qty) }));
+                          e.target.select();
+                        }}
+                        onBeforeInput={(e) => {
+                          const incoming = e.data;
+                          if (incoming && !STRICT_ASCII_DIGITS_RE.test(incoming)) {
+                            e.preventDefault();
+                            if (ARABIC_INDIC_DIGIT_RE.test(incoming)) {
+                              warnAsciiDigitsOnly();
+                            }
+                          }
+                        }}
+                        onPaste={(e) => {
+                          const pasted = e.clipboardData?.getData('text') || '';
+                          if (!pasted || !/^[0-9]+$/.test(pasted)) {
+                            e.preventDefault();
+                            if (ARABIC_INDIC_DIGIT_RE.test(pasted)) {
+                              warnAsciiDigitsOnly();
+                            }
+                          }
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            commitQtyDraft(item.product.id, item.qty);
+                            e.currentTarget.blur();
+                            setTimeout(() => searchInputRef.current?.focus(), 40);
+                            return;
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setQtyDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[item.product.id];
+                              return next;
+                            });
+                            e.currentTarget.blur();
+                            return;
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            const nextVal = Math.min(MAX_CART_QTY, item.qty + 1);
+                            setCartItemQty(item.product.id, nextVal);
+                            setQtyDrafts((prev) => ({ ...prev, [item.product.id]: String(nextVal) }));
+                            return;
+                          }
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            const nextVal = Math.max(1, item.qty - 1);
+                            setCartItemQty(item.product.id, nextVal);
+                            setQtyDrafts((prev) => ({ ...prev, [item.product.id]: String(nextVal) }));
+                            return;
+                          }
+                          if (e.ctrlKey || e.metaKey || e.altKey) return;
+                          if (e.key.length === 1 && !SINGLE_ASCII_DIGIT_RE.test(e.key)) {
+                            e.preventDefault();
+                            if (ARABIC_INDIC_DIGIT_RE.test(e.key)) {
+                              warnAsciiDigitsOnly();
+                            }
+                          }
+                        }}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          if (ARABIC_INDIC_DIGIT_RE.test(raw)) {
+                            warnAsciiDigitsOnly();
+                            return;
+                          }
+                          if (!STRICT_ASCII_DIGITS_RE.test(raw)) {
+                            return;
+                          }
+                          const trimmed = raw.slice(0, 5);
+                          setQtyDrafts((prev) => ({ ...prev, [item.product.id]: trimmed }));
+                          if (trimmed.length > 0) {
+                            const parsed = parseInt(trimmed, 10);
+                            if (Number.isInteger(parsed) && parsed >= 1) {
+                              setCartItemQty(item.product.id, parsed);
+                            }
+                          }
+                        }}
+                        onBlur={() => commitQtyDraft(item.product.id, item.qty)}
+                        className="w-12 h-8 text-center text-sm font-black border-x border-slate-200 dark:border-slate-600 bg-transparent dark:text-white outline-none focus:bg-brand-50 dark:focus:bg-brand-500/15 font-mono"
+                      />
                       <button
+                        type="button"
                         onClick={() => pushProductToCart(item.product)}
                         className="w-8 h-8 flex items-center justify-center hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-500 transition-colors font-bold"
                       >
@@ -813,7 +1114,7 @@ export default function PosView() {
                     </div>
                     <div className="text-xs font-bold text-brand-600 dark:text-brand-400">
                       {item.product.sellingPrice} × {item.qty} ={' '}
-                      <span className="text-sm">{(item.product.sellingPrice * item.qty).toLocaleString()}</span> {currency}
+                      <span className="text-sm">{roundMoney(item.product.sellingPrice * item.qty).toLocaleString()}</span> {currency}
                     </div>
                   </div>
                 </div>
@@ -988,6 +1289,181 @@ export default function PosView() {
             </button>
           </form>
         )}
+      </Modal>
+
+      {/* Inline Credit Checkout Customer Picker & Quick-Create Modal (never leaves or clears active cart) */}
+      <Modal
+        isOpen={showCreditModal}
+        onClose={() => {
+          setShowCreditModal(false);
+          setCreditModalError('');
+        }}
+        title={tr('اختر أو أضف زبوناً للكريدي', 'Assigner le Crédit à un client', 'Assign Credit to Customer')}
+        size="md"
+      >
+        <form onSubmit={handleConfirmCreditModal} className="space-y-4">
+          <div className="p-3 rounded-2xl bg-red-50 dark:bg-red-500/10 border border-red-100 dark:border-red-500/20 flex items-center justify-between">
+            <span className="text-xs font-bold text-red-700 dark:text-red-300">
+              {tr('مبلغ السلة بالكريدي', 'Montant du panier en crédit', 'Cart Credit Amount')}
+            </span>
+            <span className="text-xl font-black text-red-600 dark:text-red-400 font-mono">
+              {total.toLocaleString()} {currency}
+            </span>
+          </div>
+
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setCreditModalTab('existing');
+                setCreditModalError('');
+              }}
+              className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 ${
+                creditModalTab === 'existing'
+                  ? 'bg-brand-500 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <UserCircle className="w-4 h-4" />
+              {tr('زبون موجود', 'Client existant', 'Existing Customer')}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreditModalTab('new');
+                setCreditModalError('');
+                if (!newCustomerName && creditModalSearch.trim()) {
+                  setNewCustomerName(creditModalSearch.trim());
+                }
+              }}
+              className={`flex-1 py-2.5 px-3 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 ${
+                creditModalTab === 'new'
+                  ? 'bg-brand-500 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <UserPlus className="w-4 h-4" />
+              {tr('+ زبون جديد', '+ Nouveau client', '+ New Customer')}
+            </button>
+          </div>
+
+          {creditModalError && (
+            <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-bold">
+              {creditModalError}
+            </div>
+          )}
+
+          {creditModalTab === 'existing' ? (
+            <div className="space-y-3">
+              <div className="relative">
+                <Search className="w-4 h-4 absolute start-3 top-3 text-slate-400" />
+                <input
+                  ref={creditSearchInputRef}
+                  type="text"
+                  placeholder={t('search_customer')}
+                  value={creditModalSearch}
+                  onChange={(e) => setCreditModalSearch(e.target.value)}
+                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-9 pe-3 py-2.5 text-sm outline-none focus:border-brand-500"
+                />
+              </div>
+
+              <div className="max-h-56 overflow-y-auto rounded-2xl border border-slate-200 dark:border-slate-700 divide-y divide-slate-100 dark:divide-slate-700 custom-scrollbar">
+                {filteredCreditModalCustomers.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => setCreditModalSelectedId(c.id.toString())}
+                    className={`w-full p-3 text-start flex items-center justify-between transition-colors ${
+                      creditModalSelectedId === c.id.toString()
+                        ? 'bg-brand-50 dark:bg-brand-500/15'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-700/40'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-800 dark:text-white text-sm truncate">
+                        <span className="text-brand-500 font-mono me-1.5">#{c.customerNumber || c.id}</span>
+                        {c.name}
+                      </p>
+                      <p className="text-[11px] text-slate-400">{c.phone || '---'}</p>
+                    </div>
+                    <div className="text-end shrink-0">
+                      <span className={`text-xs font-mono font-bold ${c.totalDebt > 0 ? 'text-red-500' : 'text-emerald-500'}`}>
+                        {c.totalDebt.toLocaleString()} {currency}
+                      </span>
+                    </div>
+                  </button>
+                ))}
+                {filteredCreditModalCustomers.length === 0 && (
+                  <div className="p-6 text-center space-y-2">
+                    <p className="text-xs text-slate-400">
+                      {tr('لم يتم العثور على زبون مطابق', 'Aucun client correspondant', 'No matching customer found')}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCreditModalTab('new');
+                        if (creditModalSearch.trim()) setNewCustomerName(creditModalSearch.trim());
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-brand-500/10 text-brand-600 dark:text-brand-400 text-xs font-bold"
+                    >
+                      + {tr('إنشاء هذا الزبون الآن', 'Créer ce client maintenant', 'Create this customer now')}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              <div>
+                <label className="text-[10px] font-bold text-slate-500 mb-1 block uppercase tracking-widest">
+                  {tr('رقم الزبون الرقمي', 'N° Client', 'Customer ID')}
+                </label>
+                <input
+                  type="number"
+                  className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-brand-500 font-bold"
+                  value={newCustomerNumber}
+                  onChange={(e) => setNewCustomerNumber(e.target.value)}
+                />
+              </div>
+              <input
+                required
+                autoFocus
+                type="text"
+                placeholder={`${t('customer_name')} *`}
+                className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-brand-500 font-bold"
+                value={newCustomerName}
+                onChange={(e) => setNewCustomerName(e.target.value)}
+              />
+              <input
+                type="text"
+                placeholder={`${t('phone')} (${tr('اختياري', 'optionnel', 'optional')})`}
+                className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-xl p-3 outline-none focus:border-brand-500"
+                value={newCustomerPhone}
+                onChange={(e) => setNewCustomerPhone(e.target.value)}
+              />
+            </div>
+          )}
+
+          <div className="flex gap-3 pt-2">
+            <button
+              type="button"
+              onClick={() => setShowCreditModal(false)}
+              className="px-4 py-3 rounded-xl font-bold bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-200"
+            >
+              {t('cancel')}
+            </button>
+            <button
+              type="submit"
+              disabled={isSubmittingSale}
+              className="flex-1 bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white font-black py-3 rounded-xl shadow-lg active:scale-95 transition-all flex items-center justify-center gap-2"
+            >
+              <CreditCard className="w-5 h-5" />
+              {creditModalTab === 'new'
+                ? tr('إنشاء وتأكيد الكريدي', 'Créer & Valider Crédit', 'Create & Confirm Credit')
+                : tr('تأكيد البيع بالكريدي', 'Valider le Crédit', 'Confirm Credit Sale')}
+            </button>
+          </div>
+        </form>
       </Modal>
 
       {/* Quick Add Customer Modal */}

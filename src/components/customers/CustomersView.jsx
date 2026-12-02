@@ -107,6 +107,7 @@ export default function CustomersView() {
         setAmount('');
         setNote('');
         loadCustomers();
+        window.dispatchEvent(new CustomEvent('sales-updated'));
       } catch (err) {
         setDialogConfig({
           isOpen: true,
@@ -142,6 +143,7 @@ export default function CustomersView() {
             await window.electronAPI.deleteCustomer({ id: selectedCustomer.id, force: isForced, userId: user.id });
             setSelectedCustomer(null);
             loadCustomers();
+            window.dispatchEvent(new CustomEvent('sales-updated'));
           } catch (err) {
             setDialogConfig({
               isOpen: true,

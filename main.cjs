@@ -169,6 +169,54 @@ async function runMigrations() {
             await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN imagePath TEXT`);
         }
 
+        // Migrate SaleItem to add unitCost + productName snapshots and nullable productId (ON DELETE SET NULL)
+        // so force-deleting a product never corrupts historical sales or profit calculations.
+        const saleItemInfo = await prisma.$queryRawUnsafe(`PRAGMA table_info(SaleItem)`);
+        const saleItemCols = saleItemInfo.map(col => col.name);
+        const productIdCol = saleItemInfo.find(col => col.name === 'productId');
+        const needsSaleItemMigration =
+            saleItemInfo.length > 0 &&
+            (!saleItemCols.includes('unitCost') ||
+                !saleItemCols.includes('productName') ||
+                (productIdCol && Number(productIdCol.notnull) === 1));
+
+        if (needsSaleItemMigration) {
+            const hasUnitCost = saleItemCols.includes('unitCost');
+            const hasProductName = saleItemCols.includes('productName');
+            await prisma.$executeRawUnsafe(`PRAGMA foreign_keys = OFF;`);
+            try {
+                await prisma.$executeRawUnsafe(`DROP TABLE IF EXISTS "SaleItem_migrated";`);
+                await prisma.$executeRawUnsafe(`
+                    CREATE TABLE "SaleItem_migrated" (
+                        "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                        "quantity" REAL NOT NULL,
+                        "unitPrice" REAL NOT NULL,
+                        "unitCost" REAL,
+                        "subtotal" REAL NOT NULL,
+                        "productName" TEXT,
+                        "saleId" INTEGER NOT NULL,
+                        "productId" INTEGER,
+                        CONSTRAINT "SaleItem_productId_fkey" FOREIGN KEY ("productId") REFERENCES "Product" ("id") ON DELETE SET NULL ON UPDATE CASCADE,
+                        CONSTRAINT "SaleItem_saleId_fkey" FOREIGN KEY ("saleId") REFERENCES "Sale" ("id") ON DELETE CASCADE ON UPDATE CASCADE
+                    );
+                `);
+                await prisma.$executeRawUnsafe(`
+                    INSERT INTO "SaleItem_migrated" ("id", "quantity", "unitPrice", "unitCost", "subtotal", "productName", "saleId", "productId")
+                    SELECT si."id", si."quantity", si."unitPrice",
+                           ${hasUnitCost ? 'COALESCE(si."unitCost", p."costPrice", 0)' : 'COALESCE(p."costPrice", 0)'},
+                           si."subtotal",
+                           ${hasProductName ? 'COALESCE(si."productName", p."name")' : 'p."name"'},
+                           si."saleId", si."productId"
+                    FROM "SaleItem" si
+                    LEFT JOIN "Product" p ON p."id" = si."productId";
+                `);
+                await prisma.$executeRawUnsafe(`DROP TABLE "SaleItem";`);
+                await prisma.$executeRawUnsafe(`ALTER TABLE "SaleItem_migrated" RENAME TO "SaleItem";`);
+            } finally {
+                await prisma.$executeRawUnsafe(`PRAGMA foreign_keys = ON;`);
+            }
+        }
+
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_name_idx ON Product(name)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_description_idx ON Product(description)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_sellingPrice_idx ON Product(sellingPrice)`);
@@ -763,7 +811,7 @@ ipcMain.handle("get-catalog-stats", async () => {
         prisma.product.count(),
         prisma.product.count({ where: { sellingPrice: { lte: 0 } } }),
         prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
-        prisma.$queryRawUnsafe(`SELECT COUNT(DISTINCT productId) as cnt FROM SaleItem`),
+        prisma.$queryRawUnsafe(`SELECT COUNT(DISTINCT productId) as cnt FROM SaleItem WHERE productId IS NOT NULL`),
     ]);
     let dbSizeBytes = 0;
     try {
@@ -839,7 +887,7 @@ ipcMain.handle("clear-unpriced-catalog", async (event, { userId } = {}) => {
 
     const beforeCount = await prisma.product.count();
     await prisma.$executeRawUnsafe(
-        `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem)`
+        `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem WHERE productId IS NOT NULL)`
     );
     await prisma.$executeRawUnsafe(`VACUUM`);
     await prisma.$queryRawUnsafe(`PRAGMA wal_checkpoint(TRUNCATE);`);
@@ -872,7 +920,7 @@ ipcMain.handle("clear-all-products", async (event, { force = false, userId } = {
         });
     } else {
         await prisma.$executeRawUnsafe(
-            `DELETE FROM Product WHERE id NOT IN (SELECT DISTINCT productId FROM SaleItem)`
+            `DELETE FROM Product WHERE id NOT IN (SELECT DISTINCT productId FROM SaleItem WHERE productId IS NOT NULL)`
         );
     }
 
@@ -907,41 +955,124 @@ ipcMain.handle("clear-all-products", async (event, { force = false, userId } = {
     return { deletedCount, remainingCount, dbSizeBytes };
 });
 
-// DELETE PRODUCT — supports force delete with cascade
+// --- FINANCIAL & ACCOUNTING HELPERS (EXACT ROUNDING, COST SNAPSHOT & REALIZED PROFIT) ---
+function roundMoney(val) {
+    const n = Number(val);
+    if (!Number.isFinite(n)) return 0;
+    return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function getItemUnitCost(item) {
+    // Prefer snapshotted unitCost when > 0 so future supplier cost changes never distort past profit.
+    // If unitCost was 0/null at sale time (e.g. quick-priced 42k catalog item), fall back to current product costPrice.
+    const snap = item?.unitCost !== null && item?.unitCost !== undefined ? Number(item.unitCost) : null;
+    if (snap !== null && Number.isFinite(snap) && snap > 0) return snap;
+    const liveCost = item?.product && Number.isFinite(Number(item.product.costPrice)) ? Number(item.product.costPrice) : 0;
+    if (liveCost > 0) return liveCost;
+    return snap !== null && Number.isFinite(snap) ? snap : 0;
+}
+
+function calcSaleProfit(sale) {
+    // Only realized (CASH) sales count toward realized daily profit; unpaid CREDIT sales contribute 0 until paid.
+    if (!sale || sale.paymentType === 'CREDIT') return 0;
+    const items = Array.isArray(sale.items) ? sale.items : [];
+    let itemsSubtotal = 0;
+    let itemsProfit = 0;
+    for (const item of items) {
+        const qty = Number(item.quantity) || 0;
+        const unitPrice = Number(item.unitPrice) || 0;
+        const unitCost = getItemUnitCost(item);
+        itemsSubtotal += unitPrice * qty;
+        itemsProfit += (unitPrice - unitCost) * qty;
+    }
+    const saleTotal = Number(sale.totalAmount) || 0;
+    // Deduct any sale-level discount (if totalAmount < itemsSubtotal); TVA (totalAmount > itemsSubtotal) is excluded from profit
+    const discount = itemsSubtotal > saleTotal ? itemsSubtotal - saleTotal : 0;
+    return roundMoney(itemsProfit - discount);
+}
+
+function matchSaleDebtNote(note, saleId) {
+    if (!note) return false;
+    return new RegExp(`#${saleId}(?!\\d)`).test(String(note));
+}
+
+function formatLocalDateKey(date) {
+    const y = date.getFullYear();
+    const m = String(date.getMonth() + 1).padStart(2, '0');
+    const d = String(date.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+}
+
+// DELETE PRODUCT — returns structured response instead of throwing unhandled IPC errors;
+// force=true preserves historical SaleItem names & costs (productId -> null) so past sales & profit stay accurate.
 ipcMain.handle("delete-product", async (event, arg) => {
-    const id = typeof arg === 'object' ? arg.id : arg;
-    const force = typeof arg === 'object' ? arg.force : false;
-    const userId = typeof arg === 'object' ? arg.userId : null;
-    const product = await prisma.product.findUnique({ where: { id } });
-    if (!product) return false;
+    try {
+        const id = typeof arg === 'object' ? Number(arg.id) : Number(arg);
+        const force = typeof arg === 'object' ? !!arg.force : false;
+        const userId = typeof arg === 'object' ? (arg.userId || null) : null;
+        if (!Number.isFinite(id)) {
+            return { success: false, message: 'Invalid product ID' };
+        }
+        const product = await prisma.product.findUnique({ where: { id } });
+        if (!product) {
+            return { success: false, notFound: true, message: 'المنتج غير موجود' };
+        }
 
-    if (force) {
-        await prisma.$transaction(async (tx) => {
-            await tx.saleItem.deleteMany({ where: { productId: id } });
-            await tx.product.delete({ where: { id } });
+        const linkedSalesCount = await prisma.saleItem.count({ where: { productId: id } });
+        if (!force && linkedSalesCount > 0) {
+            return {
+                success: false,
+                requiresForce: true,
+                linkedSalesCount,
+                productName: product.name,
+                message: 'هذا المنتج مرتبط بمبيعات سابقة. استخدم الحذف القسري لتأكيد الحذف مع الحفاظ على سجل المبيعات.',
+            };
+        }
+
+        if (force && linkedSalesCount > 0) {
+            await prisma.$transaction(async (tx) => {
+                // Snapshot productName and unitCost on linked SaleItems before unlinking productId
+                const linkedItems = await tx.saleItem.findMany({ where: { productId: id } });
+                for (const item of linkedItems) {
+                    const effectiveCost =
+                        item.unitCost !== null && item.unitCost !== undefined && Number(item.unitCost) > 0
+                            ? Number(item.unitCost)
+                            : Number(product.costPrice || 0);
+                    await tx.saleItem.update({
+                        where: { id: item.id },
+                        data: {
+                            productId: null,
+                            productName: item.productName || product.name,
+                            unitCost: effectiveCost,
+                        },
+                    });
+                }
+                await tx.product.delete({ where: { id } });
+            });
+        } else {
+            await prisma.product.delete({ where: { id } });
+        }
+
+        if (product.imagePath) {
+            safeRemoveImageFile(product.imagePath);
+        }
+
+        await prisma.auditLog.create({
+            data: {
+                action: 'DELETE_PRODUCT',
+                details: `حذف المنتج: ${product.name} (ID: ${id})${force ? ' - حذف قسري' : ''}`,
+                userId: userId
+            }
         });
-    } else {
-        const hasItems = await prisma.saleItem.count({ where: { productId: id } });
-        if (hasItems > 0) {
-            throw new Error('هذا المنتج مرتبط بمبيعات. استخدم الحذف القسري لمسح السجل.');
-        }
-        await prisma.product.delete({ where: { id } });
+
+        return { success: true, forced: force, id };
+    } catch (err) {
+        console.error("delete-product error:", err);
+        return {
+            success: false,
+            message: err?.message || 'فشل حذف المنتج',
+        };
     }
-
-    if (product.imagePath) {
-        safeRemoveImageFile(product.imagePath);
-    }
-
-    // Log the action in Arabic
-    await prisma.auditLog.create({
-        data: {
-            action: 'DELETE_PRODUCT',
-            details: `حذف المنتج: ${product.name} (ID: ${id})${force ? ' - حذف قسري' : ''}`,
-            userId: userId
-        }
-    });
-
-    return true;
 });
 
 // GET CUSTOMERS — enriched with totalDebt calculation
@@ -1019,49 +1150,267 @@ ipcMain.handle("delete-customer", async (event, arg) => {
 
 ipcMain.handle("get-sales", async () => await prisma.sale.findMany({ include: { customer: true, items: { include: { product: true } } }, orderBy: { createdAt: "desc" } }));
 
-// CREATE SALE — auto-registers credit debt when payment is CREDIT
+// CREATE SALE — server-authoritative totals/cost snapshots, stock decrement & auto-credit debt
 ipcMain.handle("create-sale", async (event, data) => {
-    if (!data?.items || data.items.length === 0) {
+    if (!data?.items || !Array.isArray(data.items) || data.items.length === 0) {
         throw new Error("Panier vide / السلة فارغة");
     }
+    const paymentType = data.paymentType === 'CREDIT' ? 'CREDIT' : 'CASH';
+    const customerId = data.customerId ? parseInt(data.customerId, 10) : null;
+
+    if (paymentType === 'CREDIT' && !customerId) {
+        throw new Error("Veuillez sélectionner un client pour le crédit / يرجى اختيار زبون لعملية الكريدي");
+    }
+
     return await prisma.$transaction(async (tx) => {
-        const sale = await tx.sale.create({
-            data: {
-                totalAmount: data.totalAmount,
-                paidAmount: data.paidAmount,
-                paymentType: data.paymentType,
-                customerId: data.customerId || null,
-                userId: data.userId || null,
-                items: { create: data.items.map(i => ({ productId: i.product.id, quantity: i.qty, unitPrice: i.product.sellingPrice, subtotal: i.qty * i.product.sellingPrice })) }
-            },
-            include: { items: { include: { product: true } }, customer: true }
-        });
-        
-        for (const item of data.items) {
-            const prod = await tx.product.findUnique({ where: { id: item.product.id }, select: { stock: true } });
-            if (prod && prod.stock > 0) {
-                const nextStock = Math.max(0, prod.stock - item.qty);
-                await tx.product.update({ where: { id: item.product.id }, data: { stock: nextStock } });
+        if (customerId) {
+            const cust = await tx.customer.findUnique({ where: { id: customerId } });
+            if (!cust) {
+                throw new Error("Client introuvable / الزبون غير موجود");
             }
         }
-        
-        // Auto-register credit debt if payment type is CREDIT
-        if (data.paymentType === 'CREDIT' && data.customerId) {
-            await tx.creditDebt.create({
-                data: {
-                    customerId: data.customerId,
-                    amount: data.totalAmount,
-                    type: 'DEBT',
-                    note: `Facture #${sale.id}`
-                }
+
+        const settings = await tx.storeSettings.findUnique({ where: { id: 1 } });
+        const preparedItems = [];
+        let itemsSubtotal = 0;
+
+        for (const item of data.items) {
+            const qty = Number(item?.qty);
+            if (!Number.isFinite(qty) || qty <= 0) {
+                throw new Error("Quantité invalide / الكمية غير صالحة");
+            }
+            const prodId = Number(item?.product?.id);
+            const dbProd = Number.isFinite(prodId)
+                ? await tx.product.findUnique({ where: { id: prodId } })
+                : null;
+            if (!dbProd) {
+                throw new Error("Produit introuvable / المنتج غير موجود");
+            }
+            const unitPrice = roundMoney(
+                item?.product?.sellingPrice !== undefined && Number.isFinite(Number(item.product.sellingPrice))
+                    ? Number(item.product.sellingPrice)
+                    : Number(dbProd.sellingPrice || 0)
+            );
+            const unitCost = roundMoney(Number(dbProd.costPrice || 0));
+            const subtotal = roundMoney(qty * unitPrice);
+            itemsSubtotal = roundMoney(itemsSubtotal + subtotal);
+
+            preparedItems.push({
+                productId: dbProd.id,
+                productName: dbProd.name,
+                quantity: qty,
+                unitPrice,
+                unitCost,
+                subtotal,
+                currentStock: dbProd.stock,
             });
         }
-        
+
+        const tvaRate = settings?.enableTva && Number(settings.tva) > 0 ? Number(settings.tva) : 0;
+        const tax = tvaRate > 0 ? roundMoney((itemsSubtotal * tvaRate) / 100) : 0;
+        const rawDiscount = Number(data.discount || 0);
+        const discount = Number.isFinite(rawDiscount) && rawDiscount > 0
+            ? Math.min(roundMoney(itemsSubtotal + tax), roundMoney(rawDiscount))
+            : 0;
+        const totalAmount = roundMoney(itemsSubtotal + tax - discount);
+        const paidAmount = paymentType === 'CASH' ? totalAmount : 0;
+
+        const sale = await tx.sale.create({
+            data: {
+                totalAmount,
+                paidAmount,
+                paymentType,
+                customerId,
+                userId: data.userId || null,
+                items: {
+                    create: preparedItems.map(({ productId, productName, quantity, unitPrice, unitCost, subtotal }) => ({
+                        productId,
+                        productName,
+                        quantity,
+                        unitPrice,
+                        unitCost,
+                        subtotal,
+                    })),
+                },
+            },
+            include: { items: { include: { product: true } }, customer: true },
+        });
+
+        for (const item of preparedItems) {
+            if (item.currentStock > 0) {
+                const nextStock = Math.max(0, roundMoney(item.currentStock - item.quantity));
+                await tx.product.update({ where: { id: item.productId }, data: { stock: nextStock } });
+            }
+        }
+
+        // Auto-register credit debt if payment type is CREDIT
+        if (paymentType === 'CREDIT' && customerId) {
+            await tx.creditDebt.create({
+                data: {
+                    customerId,
+                    amount: totalAmount,
+                    type: 'DEBT',
+                    note: `Facture #${sale.id}`,
+                },
+            });
+        }
+
         return sale;
     });
 });
 
-// DELETE SALE — supports stock restore and debt correction
+// RETROACTIVE PAYMENT FLIP — Cash <-> Credit with atomic customer credit ledger adjustment
+ipcMain.handle("update-sale-payment", async (event, arg) => {
+    try {
+        const saleId = Number(arg?.saleId);
+        const targetType = arg?.paymentType === 'CREDIT' ? 'CREDIT' : 'CASH';
+        const customerId = arg?.customerId ? parseInt(arg.customerId, 10) : null;
+        const userId = arg?.userId || null;
+
+        if (!Number.isFinite(saleId)) {
+            return { success: false, message: 'Numéro de vente invalide / رقم الفاتورة غير صالح' };
+        }
+
+        const updatedSale = await prisma.$transaction(async (tx) => {
+            const sale = await tx.sale.findUnique({
+                where: { id: saleId },
+                include: { customer: true, items: { include: { product: true } } },
+            });
+            if (!sale) {
+                throw new Error('الفاتورة غير موجودة / Vente introuvable');
+            }
+
+            if (targetType === 'CREDIT') {
+                const resolvedCustomerId = customerId || sale.customerId;
+                if (!resolvedCustomerId) {
+                    throw new Error('يرجى اختيار زبون لتحويل الفاتورة إلى كريدي / Veuillez choisir un client pour le crédit');
+                }
+                const targetCustomer = await tx.customer.findUnique({ where: { id: resolvedCustomerId } });
+                if (!targetCustomer) {
+                    throw new Error('الزبون غير موجود / Client introuvable');
+                }
+
+                // Already CREDIT for the same customer -> no-op
+                if (sale.paymentType === 'CREDIT' && sale.customerId === targetCustomer.id) {
+                    return sale;
+                }
+
+                // If reassigning from another credit customer, clear old customer's linked debt first
+                if (sale.paymentType === 'CREDIT' && sale.customerId && sale.customerId !== targetCustomer.id) {
+                    const oldDebts = await tx.creditDebt.findMany({
+                        where: { customerId: sale.customerId, type: 'DEBT' },
+                    });
+                    const oldMatch =
+                        oldDebts.find((d) => matchSaleDebtNote(d.note, sale.id) && roundMoney(d.amount) === roundMoney(sale.totalAmount)) ||
+                        oldDebts.find((d) => matchSaleDebtNote(d.note, sale.id));
+                    if (oldMatch) {
+                        await tx.creditDebt.delete({ where: { id: oldMatch.id } });
+                    }
+                }
+
+                const updated = await tx.sale.update({
+                    where: { id: sale.id },
+                    data: {
+                        paymentType: 'CREDIT',
+                        paidAmount: 0,
+                        customerId: targetCustomer.id,
+                    },
+                    include: { customer: true, items: { include: { product: true } } },
+                });
+
+                // Ensure linked DEBT entry exists once for this sale
+                const existingDebts = await tx.creditDebt.findMany({
+                    where: { customerId: targetCustomer.id, type: 'DEBT' },
+                });
+                const alreadyLinked = existingDebts.some((d) => matchSaleDebtNote(d.note, sale.id));
+                if (!alreadyLinked) {
+                    await tx.creditDebt.create({
+                        data: {
+                            customerId: targetCustomer.id,
+                            amount: roundMoney(sale.totalAmount),
+                            type: 'DEBT',
+                            note: `Facture #${sale.id}`,
+                        },
+                    });
+                }
+
+                await tx.auditLog.create({
+                    data: {
+                        action: 'UPDATE_SALE_PAYMENT',
+                        details: `تحويل الفاتورة #${sale.id} إلى كريدي — الزبون: ${targetCustomer.name} (${roundMoney(sale.totalAmount)} DA)`,
+                        userId,
+                    },
+                });
+
+                return updated;
+            }
+
+            // Target is CASH (Mark as Paid)
+            if (sale.paymentType === 'CASH') {
+                return sale;
+            }
+
+            if (sale.customerId) {
+                const customerDebts = await tx.creditDebt.findMany({
+                    where: { customerId: sale.customerId },
+                });
+                const linkedDebt =
+                    customerDebts.find(
+                        (d) => d.type === 'DEBT' && matchSaleDebtNote(d.note, sale.id) && roundMoney(d.amount) === roundMoney(sale.totalAmount)
+                    ) || customerDebts.find((d) => d.type === 'DEBT' && matchSaleDebtNote(d.note, sale.id));
+
+                if (linkedDebt) {
+                    await tx.creditDebt.delete({ where: { id: linkedDebt.id } });
+                } else {
+                    // Fallback if legacy debt note didn't include #saleId: offset up to current customer balance
+                    const currentBalance = roundMoney(
+                        customerDebts.reduce((sum, d) => (d.type === 'DEBT' ? sum + d.amount : sum - d.amount), 0)
+                    );
+                    const settleAmount = Math.min(roundMoney(sale.totalAmount), Math.max(0, currentBalance));
+                    if (settleAmount > 0) {
+                        await tx.creditDebt.create({
+                            data: {
+                                customerId: sale.customerId,
+                                amount: settleAmount,
+                                type: 'PAYMENT',
+                                note: `Règlement Facture #${sale.id}`,
+                            },
+                        });
+                    }
+                }
+            }
+
+            const updated = await tx.sale.update({
+                where: { id: sale.id },
+                data: {
+                    paymentType: 'CASH',
+                    paidAmount: roundMoney(sale.totalAmount),
+                },
+                include: { customer: true, items: { include: { product: true } } },
+            });
+
+            await tx.auditLog.create({
+                data: {
+                    action: 'UPDATE_SALE_PAYMENT',
+                    details: `تحويل الفاتورة #${sale.id} من كريدي إلى نقداً (مدفوعة) (${roundMoney(sale.totalAmount)} DA)`,
+                    userId,
+                },
+            });
+
+            return updated;
+        });
+
+        return { success: true, sale: updatedSale };
+    } catch (err) {
+        console.error("update-sale-payment error:", err);
+        return {
+            success: false,
+            message: err?.message || 'فشل تعديل حالة الدفع',
+        };
+    }
+});
+
+// DELETE SALE — supports stock restore and exact debt correction
 ipcMain.handle("delete-sale", async (event, arg) => {
     const saleId = typeof arg === 'object' ? arg.saleId : arg;
     const userId = typeof arg === 'object' ? arg.userId : null;
@@ -1074,29 +1423,31 @@ ipcMain.handle("delete-sale", async (event, arg) => {
     if (!sale) throw new Error('الفاتورة غير موجودة');
     
     await prisma.$transaction(async (tx) => {
-        // Restore stock if requested
+        // Restore stock if requested (skip items whose product was previously force-deleted)
         if (options.restoreStock) {
             for (const item of sale.items) {
-                await tx.product.updateMany({
-                    where: { id: item.productId },
-                    data: { stock: { increment: item.quantity } }
-                });
+                if (item.productId) {
+                    await tx.product.updateMany({
+                        where: { id: item.productId },
+                        data: { stock: { increment: item.quantity } }
+                    });
+                }
             }
         }
         
-        // Fix debt if it was a credit sale and requested
+        // Fix debt if it was a credit sale and requested (exact #saleId token match so #1 never matches #10)
         if (options.fixDebt && sale.paymentType === 'CREDIT' && sale.customerId) {
-            // Find and delete the auto-created debt for this sale
             const debts = await tx.creditDebt.findMany({
                 where: {
                     customerId: sale.customerId,
-                    amount: sale.totalAmount,
                     type: 'DEBT',
-                    note: { contains: `#${sale.id}` }
                 }
             });
-            if (debts.length > 0) {
-                await tx.creditDebt.delete({ where: { id: debts[0].id } });
+            const match =
+                debts.find((d) => matchSaleDebtNote(d.note, sale.id) && roundMoney(d.amount) === roundMoney(sale.totalAmount)) ||
+                debts.find((d) => matchSaleDebtNote(d.note, sale.id));
+            if (match) {
+                await tx.creditDebt.delete({ where: { id: match.id } });
             }
         }
         
@@ -1308,25 +1659,43 @@ ipcMain.handle("restore-backup", async (event, { filePath } = {}) => {
     return { restored: true, relaunching: true };
 });
 ipcMain.handle("get-daily-stats", async () => {
-    const start = new Date(); start.setHours(0,0,0,0);
+    const start = new Date(); start.setHours(0, 0, 0, 0);
+    const end = new Date(); end.setHours(23, 59, 59, 999);
     const sales = await prisma.sale.findMany({
-        where: { createdAt: { gte: start } },
+        where: { createdAt: { gte: start, lte: end } },
         include: { items: { include: { product: true } } }
     });
-    const totalRevenue = sales.reduce((sum, s) => sum + s.paidAmount, 0);
-    const grossProfit = sales.reduce((sum, s) => {
-        return sum + s.items.reduce((itemSum, item) => {
-            const cost = item.product ? item.product.costPrice : 0;
-            return itemSum + ((item.unitPrice - cost) * item.quantity);
-        }, 0);
-    }, 0);
-    
-    const allDebts = await prisma.creditDebt.findMany();
-    const totalUnpaidCredit = allDebts.reduce((sum, d) => {
-        return d.type === 'DEBT' ? sum + d.amount : sum - d.amount;
-    }, 0);
-    return { totalRevenue, totalProfit: grossProfit, totalUnpaidCredit: Math.max(0, totalUnpaidCredit) };
+
+    // Only realized (CASH) sales contribute to realized Today's Sales and Today's Profit.
+    // Flipping Cash -> Credit deducts both; flipping Credit -> Cash restores both immediately.
+    const realizedSales = sales.filter((s) => s.paymentType !== 'CREDIT');
+    const totalRevenue = roundMoney(
+        realizedSales.reduce((sum, s) => sum + Number(s.paidAmount ?? s.totalAmount ?? 0), 0)
+    );
+    const totalProfit = roundMoney(
+        realizedSales.reduce((sum, s) => sum + calcSaleProfit(s), 0)
+    );
+    const todayCreditSales = roundMoney(
+        sales
+            .filter((s) => s.paymentType === 'CREDIT')
+            .reduce((sum, s) => sum + Number(s.totalAmount || 0), 0)
+    );
+
+    // Sum per-customer clamped unpaid debt so Reports ALWAYS matches CustomersView total exactly
+    const customers = await prisma.customer.findMany({ include: { debts: true } });
+    const totalUnpaidCredit = roundMoney(
+        customers.reduce((sum, c) => {
+            const custDebt = c.debts.reduce(
+                (acc, d) => (d.type === 'DEBT' ? acc + Number(d.amount || 0) : acc - Number(d.amount || 0)),
+                0
+            );
+            return sum + Math.max(0, roundMoney(custDebt));
+        }, 0)
+    );
+
+    return { totalRevenue, totalProfit, totalUnpaidCredit, todayCreditSales };
 });
+
 ipcMain.handle("get-weekly-stats", async () => {
     const days = [];
     for (let i = 6; i >= 0; i--) {
@@ -1337,11 +1706,17 @@ ipcMain.handle("get-weekly-stats", async () => {
         const sales = await prisma.sale.findMany({
             where: { createdAt: { gte: start, lte: end } }
         });
-        const total = sales.reduce((sum, s) => sum + s.totalAmount, 0);
-        days.push({ dayIndex: date.getDay(), date: date.toISOString().split('T')[0], value: total });
+        // Realized (CASH) daily revenue so Today's bar matches Today's Sales KPI identically
+        const total = roundMoney(
+            sales
+                .filter((s) => s.paymentType !== 'CREDIT')
+                .reduce((sum, s) => sum + Number(s.paidAmount ?? s.totalAmount ?? 0), 0)
+        );
+        days.push({ dayIndex: date.getDay(), date: formatLocalDateKey(date), value: total });
     }
     return days;
 });
+
 ipcMain.handle("get-extended-reports", async () => {
     const saleItems = await prisma.saleItem.findMany({
         include: { product: true }
@@ -1352,11 +1727,11 @@ ipcMain.handle("get-extended-reports", async () => {
         const key = item.product.id;
         const existing = productMap.get(key);
         if (existing) {
-            existing.value += item.quantity;
+            existing.value = roundMoney(existing.value + Number(item.quantity || 0));
         } else {
             productMap.set(key, {
                 name: item.product.name,
-                value: item.quantity,
+                value: roundMoney(Number(item.quantity || 0)),
                 product: item.product
             });
         }
@@ -1370,9 +1745,9 @@ ipcMain.handle("get-extended-reports", async () => {
     let creditTotal = 0;
     for (const sale of allSales) {
         if (sale.paymentType === 'CREDIT') {
-            creditTotal += sale.totalAmount;
+            creditTotal = roundMoney(creditTotal + Number(sale.totalAmount || 0));
         } else {
-            cashTotal += sale.totalAmount;
+            cashTotal = roundMoney(cashTotal + Number(sale.paidAmount ?? sale.totalAmount ?? 0));
         }
     }
     const paymentMethods = [

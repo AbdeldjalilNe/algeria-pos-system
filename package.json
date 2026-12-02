@@ -47,7 +47,9 @@
       "oneClick": true,
       "allowToChangeInstallationDirectory": false,
       "createDesktopShortcut": true,
-      "shortcutName": "Dz POS Pro"
+      "shortcutName": "Dz POS Pro",
+      "deleteAppDataOnUninstall": false,
+      "runAfterFinish": true
     },
     "win": {
       "target": [

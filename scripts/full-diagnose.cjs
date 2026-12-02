@@ -98,6 +98,14 @@ async function main() {
     const total = await prisma.product.count();
     assert.equal(total, 42010, `Expected 42010 products, got ${total}`);
 
+    // Verify upgraded SaleItem columns (unitCost, productName, nullable productId)
+    const saleItemCols = await prisma.$queryRawUnsafe(`PRAGMA table_info(SaleItem)`);
+    const colNames = saleItemCols.map((c) => c.name);
+    assert.ok(colNames.includes('unitCost'), 'SaleItem.unitCost column missing');
+    assert.ok(colNames.includes('productName'), 'SaleItem.productName column missing');
+    const prodIdCol = saleItemCols.find((c) => c.name === 'productId');
+    assert.equal(Number(prodIdCol?.notnull), 0, 'SaleItem.productId should be nullable (SET NULL on force delete)');
+
     const tScan = Date.now();
     const byBc = await prisma.product.findUnique({ where: { barcode: '6130640000727' } });
     const byRef = await prisma.product.findFirst({ where: { description: '6130336001823' } });
@@ -259,25 +267,123 @@ async function main() {
     return `Supplier unpaid math (25000 - 5000 - 8000 = 12000 DA) OK`;
   });
 
-  // 6. Reports & Daily Profit / Top Products
-  await test('6. Reports (Daily Revenue, Gross Profit, Top Products with imagePath)', async () => {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    const sales = await prisma.sale.findMany({
-      where: { createdAt: { gte: start } },
-      include: { items: { include: { product: true } } },
-    });
-    const rev = sales.reduce((s, x) => s + x.paidAmount, 0);
-    const profit = sales.reduce(
-      (s, x) => s + x.items.reduce((is, it) => is + (it.unitPrice - (it.product?.costPrice || 0)) * it.quantity, 0),
-      0
-    );
-    assert.equal(rev, 1045, `Expected revenue 1045, got ${rev}`);
-    // Profit: 2*(500-350) + 3*(15-10) = 300 + 15 = 315
-    assert.equal(profit, 315, `Expected profit 315, got ${profit}`);
-    const topItem = sales[0].items.find((i) => i.productId === pricedProductId);
+    // 6. Reports & Daily Profit / Cash <-> Credit Dynamic Flip / Force-Delete Preservation / Exact Debt Matching
+  await test('6. Reports Math Audit (Realized Revenue/Profit, Cash<->Credit Flip, Force-Delete Product)', async () => {
+    const roundMoney = (v) => Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+    const matchSaleDebtNote = (note, id) => !!note && new RegExp(`#${id}(?!\\d)`).test(String(note));
+    const calcProfit = (sale) => {
+      if (!sale || sale.paymentType === 'CREDIT') return 0;
+      let sub = 0;
+      let prof = 0;
+      for (const it of sale.items) {
+        const cost = it.unitCost > 0 ? it.unitCost : (it.product?.costPrice || 0);
+        sub += it.unitPrice * it.quantity;
+        prof += (it.unitPrice - cost) * it.quantity;
+      }
+      const discount = sub > sale.totalAmount ? sub - sale.totalAmount : 0;
+      return roundMoney(prof - discount);
+    };
+
+    const getStats = async () => {
+      const start = new Date(); start.setHours(0, 0, 0, 0);
+      const end = new Date(); end.setHours(23, 59, 59, 999);
+      const all = await prisma.sale.findMany({
+        where: { createdAt: { gte: start, lte: end } },
+        include: { items: { include: { product: true } } },
+      });
+      const realized = all.filter((s) => s.paymentType !== 'CREDIT');
+      const rev = roundMoney(realized.reduce((s, x) => s + x.paidAmount, 0));
+      const profit = roundMoney(realized.reduce((s, x) => s + calcProfit(x), 0));
+      const custs = await prisma.customer.findMany({ include: { debts: true } });
+      const unpaid = roundMoney(
+        custs.reduce((sum, c) => sum + Math.max(0, c.debts.reduce((a, d) => (d.type === 'DEBT' ? a + d.amount : a - d.amount), 0)), 0)
+      );
+      return { rev, profit, unpaid, all };
+    };
+
+    // Baseline: Sale #1 (CASH: 2*500 cost 350 + 3*15 cost 10 => rev=1045, profit=315, customer debt=1000)
+    const before = await getStats();
+    assert.equal(before.rev, 1045, `Expected baseline rev 1045, got ${before.rev}`);
+    assert.equal(before.profit, 315, `Expected baseline profit 315, got ${before.profit}`);
+    assert.equal(before.unpaid, 1000, `Expected baseline unpaid 1000, got ${before.unpaid}`);
+
+    const topItem = before.all[0].items.find((i) => i.productId === pricedProductId);
     assert.equal(topItem.product.imagePath, 'img_test_candia.jpg');
-    return `Revenue=1045 DA, Profit=315 DA, TopProduct imagePath verified`;
+
+    // Flip Sale #1 from CASH -> CREDIT (customerId)
+    const sale1 = before.all[0];
+    await prisma.$transaction(async (tx) => {
+      await tx.sale.update({ where: { id: sale1.id }, data: { paymentType: 'CREDIT', paidAmount: 0, customerId } });
+      await tx.creditDebt.create({ data: { customerId, amount: sale1.totalAmount, type: 'DEBT', note: `Facture #${sale1.id}` } });
+    });
+
+    const afterToCredit = await getStats();
+    assert.equal(afterToCredit.rev, 0, 'Cash->Credit must deduct realized revenue to 0');
+    assert.equal(afterToCredit.profit, 0, 'Cash->Credit must deduct realized profit to 0 (unpaid credit != realized profit)');
+    assert.equal(afterToCredit.unpaid, 2045, 'Cash->Credit must increase customer debt 1000 -> 2045');
+
+    // Verify exact regex matching (#1 must NOT match #10)
+    assert.equal(matchSaleDebtNote('Facture #1', 1), true);
+    assert.equal(matchSaleDebtNote('Facture #10', 1), false);
+    assert.equal(matchSaleDebtNote('Facture #10', 10), true);
+
+    // Flip Sale #1 back CREDIT -> CASH
+    await prisma.$transaction(async (tx) => {
+      const debts = await tx.creditDebt.findMany({ where: { customerId, type: 'DEBT' } });
+      const linked = debts.find((d) => matchSaleDebtNote(d.note, sale1.id));
+      assert.ok(linked, 'Linked debt for sale #1 missing');
+      await tx.creditDebt.delete({ where: { id: linked.id } });
+      await tx.sale.update({ where: { id: sale1.id }, data: { paymentType: 'CASH', paidAmount: sale1.totalAmount } });
+    });
+
+    const afterBackToCash = await getStats();
+    assert.equal(afterBackToCash.rev, 1045, 'Credit->Cash must restore realized revenue to 1045');
+    assert.equal(afterBackToCash.profit, 315, 'Credit->Cash must restore realized profit to 315');
+    assert.equal(afterBackToCash.unpaid, 1000, 'Credit->Cash must reduce customer debt back to 1000');
+
+    // Force-delete a product linked to a sale while preserving SaleItem snapshot & profit!
+    const tempProd = await prisma.product.create({
+      data: { barcode: '9999999999002', name: 'Produit Temporaire Test', costPrice: 200, sellingPrice: 320, stock: 5 },
+    });
+    const tempSale = await prisma.sale.create({
+      data: {
+        totalAmount: 640,
+        paidAmount: 640,
+        paymentType: 'CASH',
+        items: {
+          create: [{ productId: tempProd.id, productName: tempProd.name, quantity: 2, unitPrice: 320, unitCost: 200, subtotal: 640 }],
+        },
+      },
+    });
+    // Non-force check detects linked sales cleanly
+    const linkedCnt = await prisma.saleItem.count({ where: { productId: tempProd.id } });
+    assert.equal(linkedCnt, 1, 'Expected 1 linked SaleItem before force delete');
+    // Force delete snapshots name + cost and sets productId=null
+    await prisma.$transaction(async (tx) => {
+      await tx.saleItem.updateMany({
+        where: { productId: tempProd.id },
+        data: { productId: null, productName: tempProd.name, unitCost: tempProd.costPrice },
+      });
+      await tx.product.delete({ where: { id: tempProd.id } });
+    });
+    const afterForceDel = await getStats();
+    // Revenue = 1045 + 640 = 1685; Profit = 315 + 2*(320-200) = 555!
+    assert.equal(afterForceDel.rev, 1685, `Expected rev 1685 after force delete, got ${afterForceDel.rev}`);
+    assert.equal(afterForceDel.profit, 555, `Expected profit 555 preserved after force delete, got ${afterForceDel.profit}`);
+
+    // Clean up tempSale so downstream tests see exact 1 baseline sale
+    await prisma.saleItem.deleteMany({ where: { saleId: tempSale.id } });
+    await prisma.sale.delete({ where: { id: tempSale.id } });
+
+    // Verify strict ASCII-only quantity regex rejects Arabic-Indic digits & letters
+    const STRICT_QTY = /^[0-9]+$/;
+    assert.equal(STRICT_QTY.test('12'), true);
+    assert.equal(STRICT_QTY.test('٦١٣٤٦٠٢٠٠٠١٩٠'), false, 'Arabic-Indic numerals must be rejected');
+    assert.equal(STRICT_QTY.test('١٢'), false, 'Arabic-Indic digits must be rejected');
+    assert.equal(STRICT_QTY.test('12a'), false, 'Letters must be rejected');
+    assert.equal(STRICT_QTY.test('-5'), false, 'Negatives must be rejected');
+
+    return `Rev=1045/Profit=315; Cash<->Credit flip (0/0 <-> 1045/315, debt 2045<->1000); force-delete profit preserved (555); ASCII qty guard OK`;
   });
 
   // 7. WAL-Safe Atomic Backup (VACUUM INTO) + Rolling 7-Day Rotation + Image Sync
@@ -332,7 +438,7 @@ async function main() {
   await test('8. Catalog Reset Controls (Clear Unpriced 0 DA + Clear All + VACUUM)', async () => {
     const before = await prisma.product.count();
     await prisma.$executeRawUnsafe(
-      `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem)`
+      `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem WHERE productId IS NOT NULL)`
     );
     await prisma.$executeRawUnsafe(`VACUUM`);
     await prisma.$queryRawUnsafe(`PRAGMA wal_checkpoint(TRUNCATE);`);
@@ -402,7 +508,11 @@ main()
   })
   .finally(async () => {
     await prisma.$disconnect().catch(() => {});
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 120 });
+    } catch {
+      // ignore Windows SQLite handle release delay in OS temp folder
+    }
     console.log('\n================ FULL DIAGNOSTIC REPORT ================');
     let failed = 0;
     for (const r of results) {

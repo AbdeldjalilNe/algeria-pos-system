@@ -1,15 +1,40 @@
-import React, { useState, useEffect } from 'react';
-import { History, Search, Eye, User, CreditCard, ShoppingBag, X, Trash2 } from 'lucide-react';
+import React, { useState, useEffect, useMemo } from 'react';
+import {
+  History,
+  Search,
+  Eye,
+  User,
+  UserPlus,
+  CreditCard,
+  Banknote,
+  ArrowLeftRight,
+  ShoppingBag,
+  X,
+  Trash2,
+  CheckCircle2,
+} from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
 
 export default function SalesView() {
-  const { t, tr, currency, locale, user } = useAppContext();
+  const { t, tr, currency, locale, user, validateAlgerianPhone } = useAppContext();
   const [sales, setSales] = useState([]);
+  const [customers, setCustomers] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedSale, setSelectedSale] = useState(null);
   const [loading, setLoading] = useState(true);
   const [dialogConfig, setDialogConfig] = useState({ isOpen: false });
+
+  // Retroactive Cash <-> Credit toggle state inside View Details modal
+  const [showCreditAssign, setShowCreditAssign] = useState(false);
+  const [creditAssignMode, setCreditAssignMode] = useState('existing'); // 'existing' | 'new'
+  const [creditCustomerSearch, setCreditCustomerSearch] = useState('');
+  const [creditSelectedCustomerId, setCreditSelectedCustomerId] = useState('');
+  const [newCustomerName, setNewCustomerName] = useState('');
+  const [newCustomerPhone, setNewCustomerPhone] = useState('');
+  const [newCustomerNumber, setNewCustomerNumber] = useState('');
+  const [isUpdatingPayment, setIsUpdatingPayment] = useState(false);
+  const [paymentFeedback, setPaymentFeedback] = useState(null); // { type: 'success' | 'error', text }
 
   const loadSales = async () => {
     if (window.electronAPI) {
@@ -24,9 +49,153 @@ export default function SalesView() {
     }
   };
 
+  const loadCustomers = async () => {
+    if (!window.electronAPI) return;
+    try {
+      const [list, used] = await Promise.all([
+        window.electronAPI.getCustomers(),
+        window.electronAPI.getUsedCustomerNumbers(),
+      ]);
+      setCustomers(list || []);
+      let next = 1;
+      while ((used || []).includes(next)) next++;
+      setNewCustomerNumber(next.toString());
+    } catch (err) {
+      console.error('Failed to load customers:', err);
+    }
+  };
+
   useEffect(() => {
     loadSales();
+    loadCustomers();
   }, []);
+
+  const openSaleDetails = (sale) => {
+    setSelectedSale(sale);
+    setShowCreditAssign(false);
+    setCreditAssignMode('existing');
+    setCreditCustomerSearch('');
+    setCreditSelectedCustomerId(sale.customerId ? String(sale.customerId) : '');
+    setNewCustomerName('');
+    setNewCustomerPhone('');
+    setPaymentFeedback(null);
+    loadCustomers();
+  };
+
+  const closeSaleDetails = () => {
+    setSelectedSale(null);
+    setShowCreditAssign(false);
+    setPaymentFeedback(null);
+  };
+
+  const filteredCustomers = useMemo(() => {
+    const q = creditCustomerSearch.trim().toLowerCase();
+    return customers.filter(
+      (c) =>
+        !q ||
+        c.name.toLowerCase().includes(q) ||
+        (c.phone && c.phone.includes(q)) ||
+        (c.customerNumber && c.customerNumber.toString() === q)
+    );
+  }, [customers, creditCustomerSearch]);
+
+  const applyPaymentFlip = async ({ paymentType, customerId = null }) => {
+    if (!selectedSale || !window.electronAPI?.updateSalePayment || isUpdatingPayment) return;
+    setIsUpdatingPayment(true);
+    setPaymentFeedback(null);
+    try {
+      const res = await window.electronAPI.updateSalePayment({
+        saleId: selectedSale.id,
+        paymentType,
+        customerId,
+        userId: user?.id || null,
+      });
+      if (!res?.success || !res.sale) {
+        setPaymentFeedback({
+          type: 'error',
+          text:
+            res?.message ||
+            tr('فشل تحديث حالة الدفع', 'Échec du changement de paiement', 'Failed to update payment status'),
+        });
+        return;
+      }
+
+      setSelectedSale(res.sale);
+      setSales((prev) => prev.map((s) => (s.id === res.sale.id ? res.sale : s)));
+      setShowCreditAssign(false);
+      setCreditCustomerSearch('');
+      setNewCustomerName('');
+      setNewCustomerPhone('');
+      setPaymentFeedback({
+        type: 'success',
+        text:
+          paymentType === 'CREDIT'
+            ? tr(
+                `تم تحويل الفاتورة إلى كريدي (${res.sale.customer?.name || ''}) وتحديث التقارير`,
+                `Vente convertie en Crédit (${res.sale.customer?.name || ''}) — tableaux mis à jour`,
+                `Sale converted to Credit (${res.sale.customer?.name || ''}) — stats updated`
+              )
+            : tr(
+                'تم تحديد الفاتورة كمدفوعة (نقداً) وتعديل رصيد الزبون والتقارير',
+                'Vente marquée comme payée (Espèces) — crédit client et rapports mis à jour',
+                'Sale marked as Paid (Cash) — customer debt and stats updated'
+              ),
+      });
+      await loadCustomers();
+      window.dispatchEvent(new CustomEvent('sales-updated'));
+    } catch (err) {
+      setPaymentFeedback({ type: 'error', text: err.message });
+    } finally {
+      setIsUpdatingPayment(false);
+    }
+  };
+
+  const handleConfirmConvertToCredit = async (e) => {
+    if (e) e.preventDefault();
+    if (!selectedSale || !window.electronAPI) return;
+
+    if (creditAssignMode === 'new') {
+      const cleanName = newCustomerName.trim();
+      if (!cleanName) {
+        setPaymentFeedback({
+          type: 'error',
+          text: tr('يرجى إدخال اسم الزبون', 'Veuillez saisir le nom du client', 'Please enter customer name'),
+        });
+        return;
+      }
+      if (newCustomerPhone && !validateAlgerianPhone(newCustomerPhone)) {
+        setPaymentFeedback({ type: 'error', text: t('invalid_phone') });
+        return;
+      }
+      setIsUpdatingPayment(true);
+      setPaymentFeedback(null);
+      try {
+        const created = await window.electronAPI.createCustomer({
+          name: cleanName,
+          phone: newCustomerPhone.trim() || null,
+          customerNumber: parseInt(newCustomerNumber, 10) || undefined,
+        });
+        setIsUpdatingPayment(false);
+        await applyPaymentFlip({ paymentType: 'CREDIT', customerId: created.id });
+      } catch (err) {
+        setIsUpdatingPayment(false);
+        setPaymentFeedback({ type: 'error', text: err.message });
+      }
+      return;
+    }
+
+    if (!creditSelectedCustomerId) {
+      setPaymentFeedback({
+        type: 'error',
+        text: tr('يرجى اختيار زبون أولاً', 'Veuillez sélectionner un client', 'Please select a customer first'),
+      });
+      return;
+    }
+    await applyPaymentFlip({
+      paymentType: 'CREDIT',
+      customerId: parseInt(creditSelectedCustomerId, 10),
+    });
+  };
 
   const handleDeleteSale = (sale) => {
     const opts = [
@@ -64,7 +233,12 @@ export default function SalesView() {
               fixDebt: !!selectedOptions.fixDebt,
             },
           });
+          if (selectedSale?.id === sale.id) {
+            closeSaleDetails();
+          }
           loadSales();
+          loadCustomers();
+          window.dispatchEvent(new CustomEvent('sales-updated'));
         } catch (err) {
           console.error(err);
           alert(tr('خطأ في الحذف', 'Erreur lors de la suppression', 'Delete error'));
@@ -151,7 +325,7 @@ export default function SalesView() {
                     <td className="px-6 py-4 font-mono font-bold text-brand-600 dark:text-brand-400">#{sale.id}</td>
                     <td className="px-6 py-4 text-sm text-slate-700 dark:text-slate-200">{formatDate(sale.createdAt)}</td>
                     <td className="px-6 py-4">
-                      {sale.paymentType === 'CREDIT' && sale.customer ? (
+                      {sale.customer ? (
                         <div className="flex items-center gap-2">
                           <User className="w-4 h-4 text-brand-500" />
                           <span className="font-medium">{sale.customer.name}</span>
@@ -178,14 +352,16 @@ export default function SalesView() {
                     <td className="px-6 py-4 text-center">
                       <div className="flex items-center justify-center gap-2">
                         <button
-                          onClick={() => setSelectedSale(sale)}
+                          onClick={() => openSaleDetails(sale)}
                           className="text-brand-500 hover:text-brand-600 p-2 hover:bg-brand-50 dark:hover:bg-brand-500/10 rounded-lg transition-colors"
+                          title={tr('عرض التفاصيل', 'Voir les détails', 'View Details')}
                         >
                           <Eye className="w-5 h-5" />
                         </button>
                         <button
                           onClick={() => handleDeleteSale(sale)}
                           className="text-red-500 hover:text-red-600 p-2 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
+                          title={t('delete')}
                         >
                           <Trash2 className="w-5 h-5" />
                         </button>
@@ -201,8 +377,8 @@ export default function SalesView() {
 
       {selectedSale && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
-          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden">
-            <div className="p-6 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center bg-slate-50 dark:bg-slate-900/50">
+          <div className="bg-white dark:bg-slate-800 rounded-3xl w-full max-w-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            <div className="p-6 border-b border-slate-200 dark:border-slate-700 flex justify-between items-center bg-slate-50 dark:bg-slate-900/50 shrink-0">
               <div>
                 <h2 className="text-xl font-bold flex items-center gap-2">
                   <ShoppingBag className="w-6 h-6 text-brand-500" />
@@ -211,21 +387,33 @@ export default function SalesView() {
                 <p className="text-sm text-slate-500">{formatDate(selectedSale.createdAt)}</p>
               </div>
               <button
-                onClick={() => setSelectedSale(null)}
+                onClick={closeSaleDetails}
                 className="p-2 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-full transition-colors"
               >
                 <X className="w-5 h-5 text-slate-400" />
               </button>
             </div>
 
-            <div className="p-6">
-              <div className="grid grid-cols-2 gap-4 mb-6">
-                <div className="p-4 bg-slate-50 dark:bg-slate-900/50 rounded-2xl border border-slate-100 dark:border-slate-700">
-                  <span className="text-xs text-slate-400 block mb-1">{t('payment_method')}</span>
-                  <span className="font-bold flex items-center gap-2">
-                    <CreditCard className="w-4 h-4 text-brand-500" />
-                    {selectedSale.paymentType === 'CASH' ? t('cash') : t('credit')}
-                  </span>
+            <div className="p-6 overflow-y-auto custom-scrollbar flex-1">
+              <div className="grid grid-cols-2 gap-4 mb-4">
+                <div className="p-4 bg-slate-50 dark:bg-slate-900/50 rounded-2xl border border-slate-100 dark:border-slate-700 flex items-center justify-between gap-2">
+                  <div>
+                    <span className="text-xs text-slate-400 block mb-1">{t('payment_method')}</span>
+                    <span
+                      className={`font-bold flex items-center gap-2 ${
+                        selectedSale.paymentType === 'CASH'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-red-600 dark:text-red-400'
+                      }`}
+                    >
+                      {selectedSale.paymentType === 'CASH' ? (
+                        <Banknote className="w-4 h-4" />
+                      ) : (
+                        <CreditCard className="w-4 h-4" />
+                      )}
+                      {selectedSale.paymentType === 'CASH' ? t('cash') : t('credit')}
+                    </span>
+                  </div>
                 </div>
                 <div className="p-4 bg-slate-50 dark:bg-slate-900/50 rounded-2xl border border-slate-100 dark:border-slate-700">
                   <span className="text-xs text-slate-400 block mb-1">{t('customer')}</span>
@@ -238,17 +426,190 @@ export default function SalesView() {
                 </div>
               </div>
 
-              <div className="mb-4 font-bold text-slate-500 uppercase text-xs">
+              {/* Payment Status Feedback Banner */}
+              {paymentFeedback && (
+                <div
+                  className={`mb-4 px-4 py-2.5 rounded-xl text-xs font-bold flex items-center gap-2 border ${
+                    paymentFeedback.type === 'success'
+                      ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30'
+                      : 'bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 border-red-200 dark:border-red-500/30'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{paymentFeedback.text}</span>
+                </div>
+              )}
+
+              {/* Retroactive Cash <-> Credit Toggle Panel */}
+              <div className="mb-5">
+                {selectedSale.paymentType === 'CASH' ? (
+                  <div className="space-y-3">
+                    <button
+                      type="button"
+                      disabled={isUpdatingPayment}
+                      onClick={() => {
+                        setShowCreditAssign((prev) => !prev);
+                        setPaymentFeedback(null);
+                      }}
+                      className="w-full py-2.5 px-4 rounded-xl border-2 border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 font-bold text-sm flex items-center justify-center gap-2 transition-all"
+                    >
+                      <ArrowLeftRight className="w-4 h-4" />
+                      {tr('تحويل الفاتورة إلى كريدي', 'Convertir en Crédit', 'Convert to Credit')}
+                    </button>
+
+                    {showCreditAssign && (
+                      <form
+                        onSubmit={handleConfirmConvertToCredit}
+                        className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 space-y-3"
+                      >
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setCreditAssignMode('existing')}
+                            className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 ${
+                              creditAssignMode === 'existing'
+                                ? 'bg-brand-500 text-white shadow-sm'
+                                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <User className="w-3.5 h-3.5" />
+                            {tr('زبون موجود', 'Client existant', 'Existing Customer')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreditAssignMode('new');
+                              if (!newCustomerName && creditCustomerSearch.trim()) {
+                                setNewCustomerName(creditCustomerSearch.trim());
+                              }
+                            }}
+                            className={`flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-1.5 ${
+                              creditAssignMode === 'new'
+                                ? 'bg-brand-500 text-white shadow-sm'
+                                : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            {tr('+ زبون جديد', '+ Nouveau client', '+ New Customer')}
+                          </button>
+                        </div>
+
+                        {creditAssignMode === 'existing' ? (
+                          <div className="space-y-2">
+                            <div className="relative">
+                              <Search className="w-4 h-4 absolute start-3 top-2.5 text-slate-400" />
+                              <input
+                                type="text"
+                                placeholder={t('search_customer')}
+                                value={creditCustomerSearch}
+                                onChange={(e) => setCreditCustomerSearch(e.target.value)}
+                                className="w-full bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl ps-9 pe-3 py-2 text-sm outline-none focus:border-brand-500"
+                              />
+                            </div>
+                            <div className="max-h-36 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 divide-y divide-slate-100 dark:divide-slate-700">
+                              {filteredCustomers.map((c) => (
+                                <button
+                                  key={c.id}
+                                  type="button"
+                                  onClick={() => setCreditSelectedCustomerId(String(c.id))}
+                                  className={`w-full px-3 py-2 text-start flex items-center justify-between text-xs transition-colors ${
+                                    creditSelectedCustomerId === String(c.id)
+                                      ? 'bg-brand-50 dark:bg-brand-500/15 text-brand-700 dark:text-brand-300 font-bold'
+                                      : 'hover:bg-slate-50 dark:hover:bg-slate-700/40'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <span className="font-bold text-slate-800 dark:text-white">
+                                      #{c.customerNumber || c.id} {c.name}
+                                    </span>
+                                    {c.phone && <span className="ms-2 text-slate-400">{c.phone}</span>}
+                                  </div>
+                                  <span className={`font-mono font-bold shrink-0 ${c.totalDebt > 0 ? 'text-red-500' : 'text-emerald-500'}`}>
+                                    {c.totalDebt.toLocaleString()} {currency}
+                                  </span>
+                                </button>
+                              ))}
+                              {filteredCustomers.length === 0 && (
+                                <div className="p-3 text-center text-xs text-slate-400">
+                                  {tr('لا يوجد زبون مطابق', 'Aucun client trouvé', 'No matching customer')}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              required
+                              placeholder={`${t('customer_name')} *`}
+                              value={newCustomerName}
+                              onChange={(e) => setNewCustomerName(e.target.value)}
+                              className="sm:col-span-2 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:border-brand-500"
+                            />
+                            <input
+                              type="number"
+                              placeholder={tr('رقم الزبون', 'N° Client', 'ID')}
+                              value={newCustomerNumber}
+                              onChange={(e) => setNewCustomerNumber(e.target.value)}
+                              className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:border-brand-500"
+                            />
+                            <input
+                              type="text"
+                              placeholder={`${t('phone')} (${tr('اختياري', 'optionnel', 'optional')})`}
+                              value={newCustomerPhone}
+                              onChange={(e) => setNewCustomerPhone(e.target.value)}
+                              className="sm:col-span-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm outline-none focus:border-brand-500"
+                            />
+                          </div>
+                        )}
+
+                        <div className="flex gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setShowCreditAssign(false)}
+                            className="px-4 py-2 rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold"
+                          >
+                            {t('cancel')}
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={isUpdatingPayment}
+                            className="flex-1 py-2 px-4 rounded-xl bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white text-xs font-black shadow-sm transition-all"
+                          >
+                            {creditAssignMode === 'new'
+                              ? tr('إنشاء وتحويل إلى كريدي', 'Créer & Passer en Crédit', 'Create & Convert to Credit')
+                              : tr('تأكيد التحويل إلى كريدي', 'Confirmer en Crédit', 'Confirm Credit')}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={isUpdatingPayment}
+                    onClick={() => applyPaymentFlip({ paymentType: 'CASH' })}
+                    className="w-full py-2.5 px-4 rounded-xl border-2 border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold text-sm flex items-center justify-center gap-2 transition-all"
+                  >
+                    <Banknote className="w-4 h-4" />
+                    {tr('تحديد كمدفوع (نقداً)', 'Marquer comme Payé (Espèces)', 'Mark as Paid / Cash')}
+                  </button>
+                )}
+              </div>
+
+              <div className="mb-3 font-bold text-slate-500 uppercase text-xs">
                 {tr('المنتجات المباعة', 'Articles vendus', 'Sold Items')}
               </div>
-              <div className="space-y-3 max-h-[300px] overflow-y-auto pe-2 custom-scrollbar">
+              <div className="space-y-3 max-h-[260px] overflow-y-auto pe-2 custom-scrollbar">
                 {selectedSale.items.map((item, idx) => (
                   <div
-                    key={idx}
+                    key={item.id || idx}
                     className="flex justify-between items-center p-3 border border-slate-100 dark:border-slate-700 rounded-xl"
                   >
                     <div>
-                      <div className="font-bold text-slate-800 dark:text-slate-100">{item.product?.name}</div>
+                      <div className="font-bold text-slate-800 dark:text-slate-100">
+                        {item.product?.name || item.productName || tr('منتج محذوف', 'Article supprimé', 'Deleted product')}
+                      </div>
                       <div className="text-xs text-slate-500">
                         {item.quantity} × {item.unitPrice.toLocaleString()} {currency}
                       </div>
@@ -260,7 +621,7 @@ export default function SalesView() {
                 ))}
               </div>
 
-              <div className="mt-8 pt-6 border-t border-slate-200 dark:border-slate-700 flex justify-between items-center">
+              <div className="mt-6 pt-5 border-t border-slate-200 dark:border-slate-700 flex justify-between items-center">
                 <div className="text-slate-500 font-medium">{t('total')}</div>
                 <div className="text-3xl font-black text-brand-500">
                   {selectedSale.totalAmount.toLocaleString()}{' '}
@@ -269,7 +630,7 @@ export default function SalesView() {
               </div>
             </div>
 
-            <div className="p-4 bg-slate-50 dark:bg-slate-900/50 border-t border-slate-200 dark:border-slate-700 flex gap-4">
+            <div className="p-4 bg-slate-50 dark:bg-slate-900/50 border-t border-slate-200 dark:border-slate-700 flex gap-4 shrink-0">
               <button
                 onClick={() => {
                   window.dispatchEvent(new CustomEvent('trigger-print', { detail: { data: selectedSale } }));

@@ -120,6 +120,13 @@ const DICT = {
 export const AppProvider = ({ children }) => {
   const [lang, setLangState] = useState('fr');
   const [theme, setTheme] = useState('light');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('dzpos-sidebar-collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [user, setUser] = useState(null);
   const [storeSettings, setStoreSettings] = useState({
     storeName: 'Dz POS Pro',
@@ -195,6 +202,16 @@ export const AppProvider = ({ children }) => {
     localStorage.setItem('dzpos-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem('dzpos-sidebar-collapsed', String(sidebarCollapsed));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarCollapsed]);
+
+  const toggleSidebar = () => setSidebarCollapsed((prev) => !prev);
+
   const toggleLang = () => {
     setLangState((prev) => {
       const idx = SUPPORTED_LANGS.indexOf(prev);
@@ -235,6 +252,9 @@ export const AppProvider = ({ children }) => {
         loading,
         toggleLang,
         toggleTheme,
+        sidebarCollapsed,
+        setSidebarCollapsed,
+        toggleSidebar,
         validateAlgerianPhone: (phone) => {
           if (!phone) return false;
           const regex = /^0[2-7]\d{7,8}$/;

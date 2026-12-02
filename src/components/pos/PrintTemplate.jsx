@@ -173,7 +173,7 @@ export default function PrintTemplate() {
                 <tr key={idx} className="border-b border-dashed border-black/20">
                   <td className="py-1.5 pe-2">
                     <span className={`block font-bold truncate ${is80mm ? 'max-w-[40mm]' : 'max-w-[26mm]'}`}>
-                      {item.product?.name || tr('منتج', 'Article', 'Product')}
+                      {item.product?.name || item.productName || tr('منتج', 'Article', 'Product')}
                     </span>
                     <span className="text-[10px]">
                       {Number(item.unitPrice || 0).toLocaleString()} {currency}
@@ -198,7 +198,16 @@ export default function PrintTemplate() {
               <div className="flex justify-between text-[10px]">
                 <span>TVA ({storeSettings.tva}%)</span>
                 <span>
-                  {((totalAmount * storeSettings.tva) / 100).toLocaleString()} {currency}
+                  {(() => {
+                    const itemsSub = items.reduce(
+                      (s, it) => s + Number(it.subtotal ?? Number(it.unitPrice || 0) * Number(it.quantity || 0)),
+                      0
+                    );
+                    const diff = Math.round((Number(totalAmount || 0) - itemsSub) * 100) / 100;
+                    const tvaVal = diff > 0 ? diff : Math.round(((itemsSub * Number(storeSettings.tva)) / 100) * 100) / 100;
+                    return tvaVal.toLocaleString();
+                  })()}{' '}
+                  {currency}
                 </span>
               </div>
             )}

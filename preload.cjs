@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Sales & Reports
   getSales: () => ipcRenderer.invoke('get-sales'),
   createSale: (data) => ipcRenderer.invoke('create-sale', data),
+  updateSalePayment: (data) => ipcRenderer.invoke('update-sale-payment', data),
   deleteSale: (data) => ipcRenderer.invoke('delete-sale', data),
   getDailyStats: () => ipcRenderer.invoke('get-daily-stats'),
   getWeeklyStats: () => ipcRenderer.invoke('get-weekly-stats'),

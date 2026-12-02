@@ -1,4 +1,4 @@
-import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle } from 'lucide-react';
+import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import { useAppContext } from '../../context/AppProvider';
 
@@ -9,7 +9,7 @@ const LANG_OPTIONS = [
 ];
 
 export default function Header() {
-  const { lang, setLang, theme, toggleTheme, storeSettings, t, tr } = useAppContext();
+  const { lang, setLang, theme, toggleTheme, storeSettings, t, tr, sidebarCollapsed, toggleSidebar } = useAppContext();
   const [alertState, setAlertState] = useState({ totalCount: 0, outOfStock: [], lowStock: [] });
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const dropdownRef = useRef(null);
@@ -45,7 +45,30 @@ export default function Header() {
 
   return (
     <header className="h-16 bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 flex items-center justify-between px-4 lg:px-6 shadow-sm z-50 transition-colors no-print">
-      <div className="flex items-center">
+      <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          aria-label={
+            sidebarCollapsed
+              ? tr('إظهار القائمة الجانبية', 'Afficher la barre latérale', 'Show Sidebar')
+              : tr('إخفاء القائمة الجانبية', 'Masquer la barre latérale', 'Hide Sidebar')
+          }
+          title={
+            sidebarCollapsed
+              ? tr('إظهار القائمة الجانبية', 'Afficher la barre latérale', 'Show Sidebar')
+              : tr('إخفاء القائمة الجانبية', 'Masquer la barre latérale', 'Hide Sidebar')
+          }
+          className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors border border-slate-200 dark:border-slate-700 flex items-center justify-center shrink-0"
+        >
+          {lang === 'ar' ? (
+            sidebarCollapsed ? <PanelRightOpen className="w-5 h-5 text-brand-500" /> : <PanelRightClose className="w-5 h-5" />
+          ) : sidebarCollapsed ? (
+            <PanelLeftOpen className="w-5 h-5 text-brand-500" />
+          ) : (
+            <PanelLeftClose className="w-5 h-5" />
+          )}
+        </button>
         <h2 className="text-brand-600 dark:text-brand-400 font-bold text-lg lg:text-xl truncate max-w-[200px] lg:max-w-md">
           {storeSettings?.storeName || 'Dz POS Pro'}
         </h2>

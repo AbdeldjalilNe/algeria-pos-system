@@ -52,6 +52,11 @@ export default function ReportsView() {
 
   useEffect(() => {
     fetchData();
+    const handleRefresh = () => {
+      fetchData();
+    };
+    window.addEventListener('sales-updated', handleRefresh);
+    return () => window.removeEventListener('sales-updated', handleRefresh);
   }, []);
 
   const weeklyStats = useMemo(() => {

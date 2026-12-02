@@ -15,7 +15,7 @@ import { useAppContext } from '../../context/AppProvider';
 import logo from '../../assets/logo.png';
 
 export default function Sidebar() {
-  const { t, tr, logout, user } = useAppContext();
+  const { t, tr, logout, user, sidebarCollapsed } = useAppContext();
   const navigate = useNavigate();
 
   const navItems = [
@@ -33,7 +33,15 @@ export default function Sidebar() {
   const allowedItems = navItems.filter(item => item.roles.includes(user?.role));
 
   return (
-    <aside className="w-64 bg-white dark:bg-slate-900 border-e border-slate-100 dark:border-slate-800 flex flex-col h-screen no-print">
+    <aside
+      aria-hidden={sidebarCollapsed}
+      className={`${
+        sidebarCollapsed
+          ? 'w-0 opacity-0 border-0 pointer-events-none'
+          : 'w-64 opacity-100 border-e border-slate-100 dark:border-slate-800'
+      } bg-white dark:bg-slate-900 flex flex-col h-screen shrink-0 overflow-hidden transition-all duration-200 ease-in-out no-print`}
+    >
+      <div className="w-64 flex flex-col h-full">
       <div className="p-6">
         <h2 className="text-xl font-black text-brand-600 dark:text-brand-500 tracking-tighter flex items-center gap-2">
             <div className="w-8 h-8 rounded-lg overflow-hidden shrink-0">
@@ -87,6 +95,7 @@ export default function Sidebar() {
           <LogOut className="w-5 h-5" />
           {t('logout')}
         </button>
+      </div>
       </div>
     </aside>
   );
