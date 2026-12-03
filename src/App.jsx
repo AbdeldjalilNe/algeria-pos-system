@@ -12,12 +12,16 @@ import AuditLogsView from './components/logs/AuditLogsView';
 import PrintTemplate from './components/pos/PrintTemplate';
 import BarcodePrintTemplate from './components/barcodes/BarcodePrintTemplate';
 import LoginView from './components/auth/LoginView';
+import LicenseLockScreen from './components/license/LicenseLockScreen';
 import { useAppContext } from './context/AppProvider';
 
 export default function App() {
-  const { user, loading } = useAppContext();
+  const { user, loading, licenseStatus } = useAppContext();
 
   if (loading) return null;
+
+  // Enforce hardware-bound 50h evaluation / permanent license gate before app access
+  if (licenseStatus?.locked) return <LicenseLockScreen />;
 
   // Check authentication
   if (!user) return <LoginView />;

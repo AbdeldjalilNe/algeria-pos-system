@@ -13,13 +13,29 @@ import {
   RefreshCw,
   Barcode,
   ReceiptText,
+  KeyRound,
+  ShieldCheck,
+  Copy,
+  Check,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import DataManagementPanel from './DataManagementPanel';
 
+function formatLicenseKeyInput(raw) {
+  const clean = String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z0-9]/g, '')
+    .slice(0, 20);
+  const groups = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    groups.push(clean.slice(i, i + 4));
+  }
+  return groups.join('-');
+}
+
 export default function SettingsView() {
-  const { t, tr, user, refreshSettings } = useAppContext();
+  const { t, tr, user, refreshSettings, licenseStatus, refreshLicenseStatus, activateLicense } = useAppContext();
 
   // Store Settings (DB Backed)
   const [storeName, setStoreName] = useState('Dz POS Pro');
@@ -51,6 +67,12 @@ export default function SettingsView() {
   const [staffUser, setStaffUser] = useState('');
   const [staffPass, setStaffPass] = useState('');
   const [staffRole, setStaffRole] = useState('CASHIER');
+
+  // Offline License Activation State (Bottom Card)
+  const [licenseKeyInput, setLicenseKeyInput] = useState('');
+  const [licenseSubmitting, setLicenseSubmitting] = useState(false);
+  const [licenseFeedback, setLicenseFeedback] = useState(null); // { type: 'success' | 'error', text }
+  const [copiedMachineId, setCopiedMachineId] = useState(false);
 
   const loadPrinters = useCallback(async () => {
     if (!window.electronAPI?.getPrinters) return;
@@ -101,6 +123,8 @@ export default function SettingsView() {
     loadSettings();
     fetchUsers();
     loadPrinters();
+    refreshLicenseStatus?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadPrinters]);
 
   const handleLogoChange = (e) => {
@@ -649,6 +673,148 @@ export default function SettingsView() {
           </div>
         </div>
       )}
+
+      {/* License & Offline Activation (Bottom of Settings) */}
+      <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-6 max-w-2xl mt-8 mb-10">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-700 pb-3 mb-5">
+          <h3 className="font-bold text-lg text-slate-800 dark:text-white flex items-center gap-2">
+            <KeyRound className="w-5 h-5 text-brand-500" />
+            {tr('الترخيص والتفعيل', 'Licence & Activation', 'License & Activation')}
+          </h3>
+          {licenseStatus?.activated ? (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-black bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-500/30">
+              <ShieldCheck className="w-4 h-4" />
+              {tr('مفعّلة مدى الحياة', 'Activée à vie', 'Activated Forever')}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+              {tr(
+                `نسخة تجريبية — متبقي ${licenseStatus?.hoursRemaining ?? 0} سا ${licenseStatus?.minutesRemaining ?? 0} د`,
+                `Évaluation — ${licenseStatus?.hoursRemaining ?? 0}h ${licenseStatus?.minutesRemaining ?? 0}m restantes`,
+                `Evaluation — ${licenseStatus?.hoursRemaining ?? 0}h ${licenseStatus?.minutesRemaining ?? 0}m left`
+              )}
+            </span>
+          )}
+        </div>
+
+        {/* Machine ID Row */}
+        <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3 mb-4">
+          <div>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+              {tr('معرف هذا الحاسوب (Machine ID)', 'Identifiant Machine (Machine ID)', 'Machine ID')}
+            </p>
+            <p className="font-mono text-base font-black text-brand-600 dark:text-brand-400 tracking-wider select-all mt-0.5">
+              {licenseStatus?.machineId || '—'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={async () => {
+              if (!licenseStatus?.machineId) return;
+              try {
+                await navigator.clipboard.writeText(licenseStatus.machineId);
+                setCopiedMachineId(true);
+                setTimeout(() => setCopiedMachineId(false), 2000);
+              } catch {
+                // ignore clipboard failure
+              }
+            }}
+            className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:border-brand-500 text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5 transition-colors"
+          >
+            {copiedMachineId ? <Check className="w-4 h-4 text-emerald-500" /> : <Copy className="w-4 h-4" />}
+            {copiedMachineId ? tr('تم النسخ', 'Copié', 'Copied') : tr('نسخ المعرف', 'Copier ID', 'Copy ID')}
+          </button>
+        </div>
+
+        {!licenseStatus?.activated ? (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!licenseKeyInput.trim() || licenseSubmitting) return;
+              setLicenseSubmitting(true);
+              setLicenseFeedback(null);
+              try {
+                const res = await activateLicense(licenseKeyInput);
+                if (res?.success) {
+                  setLicenseKeyInput('');
+                  setLicenseFeedback({
+                    type: 'success',
+                    text: tr(
+                      'تم تفعيل النسخة الدائمة بنجاح! تم إلغاء الحد الزمني نهائياً.',
+                      'Licence activée avec succès ! La limite de 50 heures est définitivement désactivée.',
+                      'Permanent license activated! The 50-hour limit is permanently disabled.'
+                    ),
+                  });
+                } else {
+                  setLicenseFeedback({
+                    type: 'error',
+                    text: tr(
+                      'مفتاح التفعيل غير صحيح لهذا الحاسوب. تحقق من الأحرف وأعد المحاولة.',
+                      'Clé invalide pour cet ordinateur. Vérifiez les caractères et réessayez.',
+                      'Invalid activation key for this PC. Double-check the characters and try again.'
+                    ),
+                  });
+                }
+              } catch (err) {
+                setLicenseFeedback({
+                  type: 'error',
+                  text: err?.message || tr('فشل التفعيل', 'Échec de l’activation', 'Activation failed'),
+                });
+              } finally {
+                setLicenseSubmitting(false);
+              }
+            }}
+            className="space-y-3"
+          >
+            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400">
+              {tr('أدخل مفتاح التفعيل (20 حرفاً)', 'Saisir le token d’activation (20 caractères)', 'Enter Activation Token (20 chars)')}
+            </label>
+            <div className="flex flex-col sm:flex-row gap-3">
+              <input
+                type="text"
+                dir="ltr"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="DZP1-XXXX-XXXX-XXXX-XXXX"
+                value={licenseKeyInput}
+                onChange={(e) => {
+                  setLicenseKeyInput(formatLicenseKeyInput(e.target.value));
+                  if (licenseFeedback) setLicenseFeedback(null);
+                }}
+                className="flex-1 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-brand-500 rounded-xl px-4 py-3 font-mono text-sm font-black tracking-widest uppercase outline-none text-slate-800 dark:text-white"
+              />
+              <button
+                type="submit"
+                disabled={licenseSubmitting || licenseKeyInput.replace(/-/g, '').length < 20}
+                className="bg-brand-500 hover:bg-brand-600 disabled:bg-slate-200 dark:disabled:bg-slate-700 disabled:text-slate-400 text-white px-6 py-3 rounded-xl font-black text-sm shadow-sm transition-all active:scale-95 flex items-center justify-center gap-2 shrink-0"
+              >
+                <ShieldCheck className="w-4 h-4" />
+                {licenseSubmitting ? tr('تحقق...', 'Vérification...', 'Checking...') : tr('تفعيل', 'Valider', 'Validate')}
+              </button>
+            </div>
+            {licenseFeedback && (
+              <p
+                className={`text-xs font-bold ${
+                  licenseFeedback.type === 'success' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'
+                }`}
+              >
+                {licenseFeedback.text}
+              </p>
+            )}
+          </form>
+        ) : (
+          <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-2">
+            <ShieldCheck className="w-5 h-5 shrink-0" />
+            <span>
+              {tr(
+                'هذا الحاسوب مفعّل بنسخة Dz POS Pro الدائمة دون أي حدود زمنية.',
+                'Cet ordinateur dispose d’une licence Dz POS Pro permanente sans aucune limite de temps.',
+                'This PC has a permanent Dz POS Pro license with no time limits.'
+              )}
+            </span>
+          </div>
+        )}
+      </div>
 
       <ConfirmDialog
         isOpen={showSuccess}

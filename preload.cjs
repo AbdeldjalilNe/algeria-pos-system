@@ -66,4 +66,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   // Audit Logs
   getAuditLogs: () => ipcRenderer.invoke('get-audit-logs'),
   createAuditLog: (data) => ipcRenderer.invoke('create-audit-log', data),
+
+  // Offline Licensing & Activation
+  getLicenseStatus: () => ipcRenderer.invoke('get-license-status'),
+  activateLicense: (token) => ipcRenderer.invoke('activate-license', token),
+  onLicenseStatusChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const handler = (_event, status) => callback(status);
+    ipcRenderer.on('license-status-changed', handler);
+    return () => ipcRenderer.removeListener('license-status-changed', handler);
+  },
 });

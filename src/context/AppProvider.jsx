@@ -128,6 +128,7 @@ export const AppProvider = ({ children }) => {
     }
   });
   const [user, setUser] = useState(null);
+  const [licenseStatus, setLicenseStatus] = useState(null);
   const [storeSettings, setStoreSettings] = useState({
     storeName: 'Dz POS Pro',
     printerType: '80mm',
@@ -157,8 +158,12 @@ export const AppProvider = ({ children }) => {
         if (savedUser) setUser(JSON.parse(savedUser));
 
         if (window.electronAPI) {
-          const dbSettings = await window.electronAPI.getStoreSettings();
+          const [dbSettings, lic] = await Promise.all([
+            window.electronAPI.getStoreSettings(),
+            window.electronAPI.getLicenseStatus ? window.electronAPI.getLicenseStatus() : Promise.resolve(null),
+          ]);
           if (dbSettings) setStoreSettings(dbSettings);
+          if (lic) setLicenseStatus(lic);
         }
       } catch (err) {
         console.error('App Init Error:', err);
@@ -168,6 +173,16 @@ export const AppProvider = ({ children }) => {
     };
 
     initApp();
+
+    const unsubscribeLicense = window.electronAPI?.onLicenseStatusChanged
+      ? window.electronAPI.onLicenseStatusChanged((nextStatus) => {
+          if (nextStatus) setLicenseStatus(nextStatus);
+        })
+      : () => {};
+
+    return () => {
+      unsubscribeLicense();
+    };
   }, []);
 
   const login = async (username, password) => {
@@ -228,6 +243,26 @@ export const AppProvider = ({ children }) => {
     }
   };
 
+  const refreshLicenseStatus = async () => {
+    if (window.electronAPI?.getLicenseStatus) {
+      const lic = await window.electronAPI.getLicenseStatus();
+      if (lic) setLicenseStatus(lic);
+      return lic;
+    }
+    return null;
+  };
+
+  const activateLicense = async (rawToken) => {
+    if (!window.electronAPI?.activateLicense) {
+      return { success: false, message: 'Electron API unavailable' };
+    }
+    const res = await window.electronAPI.activateLicense(rawToken);
+    if (res?.status) {
+      setLicenseStatus(res.status);
+    }
+    return res;
+  };
+
   const t = (key) => DICT[key]?.[lang] || DICT[key]?.fr || DICT[key]?.en || key;
   const tr = (ar, fr, en) => (lang === 'ar' ? ar : lang === 'fr' ? fr : en);
   const currency = lang === 'ar' ? 'دج' : lang === 'fr' ? 'DA' : 'DZD';
@@ -245,6 +280,9 @@ export const AppProvider = ({ children }) => {
         logout,
         storeSettings,
         refreshSettings,
+        licenseStatus,
+        refreshLicenseStatus,
+        activateLicense,
         t,
         tr,
         currency,

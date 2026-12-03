@@ -15,6 +15,11 @@ async function main() {
   }
   const prisma = new PrismaClient();
   try {
+    // Ensure bundled release DB NEVER ships with a developer firstRunDate baked in
+    const cols = await prisma.$queryRawUnsafe('PRAGMA table_info(StoreSettings)').catch(() => []);
+    if (cols.some((c) => c.name === 'firstRunDate')) {
+      await prisma.$executeRawUnsafe('UPDATE StoreSettings SET firstRunDate = NULL WHERE id = 1').catch(() => {});
+    }
     await prisma.$queryRawUnsafe('PRAGMA wal_checkpoint(TRUNCATE);');
     const count = await prisma.product.count();
     const users = await prisma.user.count();

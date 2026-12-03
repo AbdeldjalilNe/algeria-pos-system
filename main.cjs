@@ -3,6 +3,24 @@ const path = require("node:path");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
 const { PrismaClient } = require("./prisma/client");
+const license = require("./license.cjs");
+
+// License IPC gate: when the 50h evaluation expires (or is tampered), block all
+// business IPC channels while keeping license status & activation always reachable.
+const LICENSE_EXEMPT_CHANNELS = new Set([
+    "get-license-status",
+    "activate-license",
+    "get-store-settings",
+]);
+const _origIpcHandle = ipcMain.handle.bind(ipcMain);
+ipcMain.handle = (channel, listener) => {
+    return _origIpcHandle(channel, async (event, ...args) => {
+        if (!LICENSE_EXEMPT_CHANNELS.has(channel) && license.isAppLocked()) {
+            throw new Error("LICENSE_LOCKED");
+        }
+        return await listener(event, ...args);
+    });
+};
 
 // Register custom offline image protocol before app is ready
 protocol.registerSchemesAsPrivileged([
@@ -522,12 +540,62 @@ function registerImageProtocol() {
     });
 }
 
+let licenseHeartbeatTimer = null;
+
+function broadcastLicenseStatus(status) {
+    for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) {
+            win.webContents.send("license-status-changed", status);
+        }
+    }
+}
+
+ipcMain.handle("get-license-status", async () => {
+    return await license.evaluateLicense(prisma);
+});
+
+ipcMain.handle("activate-license", async (event, rawToken) => {
+    const res = await license.activateLicense(rawToken, prisma);
+    if (res?.success && res.status) {
+        broadcastLicenseStatus(res.status);
+    }
+    return res;
+});
+
 app.whenReady().then(async () => {
-    await seedAdmin();
-    registerImageProtocol();
-    createWindow();
-    await restartAutoBackupDaemon();
-    setTimeout(runScheduledBackup, 8000);
+    try {
+        await seedAdmin();
+        await license.evaluateLicense(prisma).catch((err) => {
+            console.error("License init warning:", err);
+        });
+        registerImageProtocol();
+        createWindow();
+        await restartAutoBackupDaemon();
+        setTimeout(runScheduledBackup, 8000);
+
+        // 5-minute license heartbeat (updates lastSeenAt & locks live if 50h expires while running)
+        licenseHeartbeatTimer = setInterval(async () => {
+            try {
+                const prev = license.getCachedLicenseStatus();
+                const next = await license.evaluateLicense(prisma);
+                if (!prev || prev.state !== next.state || prev.locked !== next.locked) {
+                    broadcastLicenseStatus(next);
+                }
+            } catch (err) {
+                console.error("License heartbeat error:", err);
+            }
+        }, 5 * 60 * 1000);
+    } catch (fatalErr) {
+        console.error("Fatal startup error:", fatalErr);
+        try {
+            const logPath = path.join(app.getPath("userData"), "startup-error.log");
+            fs.writeFileSync(logPath, `${new Date().toISOString()}\n${fatalErr?.stack || fatalErr}\n`, "utf8");
+        } catch {
+            // ignore log failure
+        }
+        dialog.showErrorBox("Dz POS Pro — Startup Error", String(fatalErr?.message || fatalErr));
+        app.quit();
+    }
 });
 
 app.on("before-quit", (event) => {
@@ -539,9 +607,14 @@ app.on("before-quit", (event) => {
         clearInterval(backupTimer);
         backupTimer = null;
     }
+    if (licenseHeartbeatTimer) {
+        clearInterval(licenseHeartbeatTimer);
+        licenseHeartbeatTimer = null;
+    }
 
     (async () => {
         try {
+            await license.evaluateLicense(prisma, { forceHeartbeatWrite: true }).catch(() => {});
             const settings = await prisma.storeSettings.findUnique({ where: { id: 1 } });
             if (settings?.autoBackupPath && fs.existsSync(settings.autoBackupPath)) {
                 await Promise.race([
