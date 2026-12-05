@@ -84,10 +84,27 @@ const imagesDir = isDev
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 fs.mkdirSync(imagesDir, { recursive: true });
 
-if (!isDev && !fs.existsSync(dbPath)) {
-    const bundledDbPath = path.join(process.resourcesPath, "dev.db");
-    if (fs.existsSync(bundledDbPath)) {
-        fs.copyFileSync(bundledDbPath, dbPath);
+const v12ResetMarker = path.join(app.getPath("userData"), ".db_v1.2.0_reset");
+const bundledDbPath = path.join(process.resourcesPath, "dev.db");
+if (!isDev && fs.existsSync(bundledDbPath)) {
+    const needsV12Reset = !fs.existsSync(v12ResetMarker);
+    if (!fs.existsSync(dbPath) || needsV12Reset) {
+        try {
+            if (fs.existsSync(dbPath)) {
+                const safetyPath = path.join(app.getPath("userData"), "dev_pre_v1.2_backup.db");
+                if (!fs.existsSync(safetyPath)) {
+                    fs.copyFileSync(dbPath, safetyPath);
+                }
+            }
+            for (const suffix of ["", "-wal", "-shm"]) {
+                const target = dbPath + suffix;
+                if (fs.existsSync(target)) fs.unlinkSync(target);
+            }
+            fs.copyFileSync(bundledDbPath, dbPath);
+            fs.writeFileSync(v12ResetMarker, new Date().toISOString(), "utf8");
+        } catch (resetErr) {
+            console.error("v1.2.0 DB reset error:", resetErr);
+        }
     }
 }
 
@@ -198,6 +215,9 @@ async function runMigrations() {
         if (purchaseCols.length > 0 && !purchaseCols.includes('discount')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE Purchase ADD COLUMN discount REAL NOT NULL DEFAULT 0`);
         }
+        if (purchaseCols.length > 0 && !purchaseCols.includes('updateStock')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Purchase ADD COLUMN updateStock INTEGER NOT NULL DEFAULT 1`);
+        }
 
         await prisma.$executeRawUnsafe(`
             CREATE TABLE IF NOT EXISTS "PurchaseItem" (
@@ -217,11 +237,38 @@ async function runMigrations() {
                 "newSellingPrice" REAL,
                 "priceVariance" REAL NOT NULL DEFAULT 0,
                 "pricesApplied" INTEGER NOT NULL DEFAULT 0,
+                "stockAction" TEXT NOT NULL DEFAULT 'NONE',
+                "stockAdded" REAL NOT NULL DEFAULT 0,
                 CONSTRAINT "PurchaseItem_purchaseId_fkey" FOREIGN KEY ("purchaseId") REFERENCES "Purchase" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
                 CONSTRAINT "PurchaseItem_productId_fkey" FOREIGN KEY ("productId") REFERENCES "Product" ("id") ON DELETE SET NULL ON UPDATE CASCADE
             );
         `);
+        const piInfo = await prisma.$queryRawUnsafe(`PRAGMA table_info(PurchaseItem)`);
+        const piCols = piInfo.map(col => col.name);
+        if (piCols.length > 0 && !piCols.includes('stockAction')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE PurchaseItem ADD COLUMN stockAction TEXT NOT NULL DEFAULT 'NONE'`);
+        }
+        if (piCols.length > 0 && !piCols.includes('stockAdded')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE PurchaseItem ADD COLUMN stockAdded REAL NOT NULL DEFAULT 0`);
+        }
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS PurchaseItem_purchaseId_idx ON PurchaseItem(purchaseId)`);
+
+        await prisma.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "StockBatch" (
+                "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                "productId" INTEGER NOT NULL,
+                "purchaseId" INTEGER,
+                "initialQty" REAL NOT NULL,
+                "remainingQty" REAL NOT NULL,
+                "costPrice" REAL NOT NULL,
+                "sellingPrice" REAL NOT NULL,
+                "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                CONSTRAINT "StockBatch_productId_fkey" FOREIGN KEY ("productId") REFERENCES "Product" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+                CONSTRAINT "StockBatch_purchaseId_fkey" FOREIGN KEY ("purchaseId") REFERENCES "Purchase" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+        `);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS StockBatch_productId_createdAt_idx ON StockBatch(productId, createdAt)`);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS StockBatch_purchaseId_idx ON StockBatch(purchaseId)`);
 
         // Migrate SaleItem to add unitCost + productName snapshots and nullable productId (ON DELETE SET NULL)
         // so force-deleting a product never corrupts historical sales or profit calculations.
@@ -734,8 +781,24 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
             prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
             prisma.product.count({ where: { isPinned: true } })
         ]);
+        const lowIds = items.map((i) => i.id);
+        const lowBatches = lowIds.length > 0
+            ? await prisma.stockBatch.findMany({
+                where: { productId: { in: lowIds } },
+                orderBy: [{ createdAt: 'asc' }, { id: 'asc' }]
+            })
+            : [];
+        const batchMap = new Map();
+        for (const b of lowBatches) {
+            if (!batchMap.has(b.productId)) batchMap.set(b.productId, []);
+            batchMap.get(b.productId).push(b);
+        }
         return {
-            items: items.map((item) => ({ ...item, isPinned: Boolean(item.isPinned) })),
+            items: items.map((item) => ({
+                ...item,
+                isPinned: Boolean(item.isPinned),
+                batches: batchMap.get(item.id) || []
+            })),
             total,
             totalCatalog,
             pricedCount,
@@ -750,6 +813,9 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
     const [items, total, totalCatalog, pricedCount, pinnedCount] = await Promise.all([
         prisma.product.findMany({
             where,
+            include: {
+                batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] }
+            },
             orderBy: [
                 { isPinned: 'desc' },
                 { sellingPrice: 'desc' },
@@ -768,7 +834,8 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
     // If user typed an exact barcode, ensure it appears first
     if (rawSearch && page === 1 && !items.some(p => p.barcode === rawSearch)) {
         const exact = await prisma.product.findFirst({
-            where: { OR: [{ barcode: rawSearch }, { description: rawSearch }] }
+            where: { OR: [{ barcode: rawSearch }, { description: rawSearch }] },
+            include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } }
         });
         if (exact) {
             items.unshift(exact);
@@ -808,6 +875,60 @@ ipcMain.handle("toggle-pin-product", async (event, { id, isPinned }) => {
     });
 });
 
+// Manually promote a queued FIFO StockBatch onto the active Product shelf immediately
+ipcMain.handle("promote-stock-batch", async (event, { batchId, userId }) => {
+    const id = parseInt(batchId, 10);
+    if (!Number.isInteger(id)) throw new Error("Lot invalide");
+    return await prisma.$transaction(async (tx) => {
+        const batch = await tx.stockBatch.findUnique({ where: { id } });
+        if (!batch) throw new Error("Lot introuvable");
+        const prod = await tx.product.findUnique({ where: { id: batch.productId } });
+        if (!prod) throw new Error("Produit introuvable");
+
+        const mergedStock = roundMoney(Math.max(0, Number(prod.stock || 0)) + Number(batch.remainingQty || 0));
+        const updated = await tx.product.update({
+            where: { id: prod.id },
+            data: {
+                stock: mergedStock,
+                costPrice: batch.costPrice,
+                sellingPrice: batch.sellingPrice,
+            },
+            include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
+        });
+        await tx.stockBatch.delete({ where: { id: batch.id } });
+        await tx.auditLog.create({
+            data: {
+                action: 'PROMOTE_STOCK_BATCH',
+                details: `Activation manuelle lot FIFO: ${prod.name} -> Stock ${mergedStock}, Achat ${batch.costPrice} DA, Vente ${batch.sellingPrice} DA`,
+                userId: userId ? parseInt(userId, 10) : null,
+            },
+        });
+        return {
+            ...updated,
+            batches: (updated.batches || []).filter((b) => b.id !== batch.id),
+        };
+    });
+});
+
+ipcMain.handle("delete-stock-batch", async (event, { batchId, userId }) => {
+    const id = parseInt(batchId, 10);
+    if (!Number.isInteger(id)) throw new Error("Lot invalide");
+    const batch = await prisma.stockBatch.findUnique({
+        where: { id },
+        include: { product: { select: { name: true } } },
+    });
+    if (!batch) return { success: false };
+    await prisma.stockBatch.delete({ where: { id } });
+    await prisma.auditLog.create({
+        data: {
+            action: 'DELETE_STOCK_BATCH',
+            details: `Suppression lot FIFO en attente: ${batch.product?.name || '#' + batch.productId} (${batch.remainingQty}u @ ${batch.sellingPrice} DA)`,
+            userId: userId ? parseInt(userId, 10) : null,
+        },
+    });
+    return { success: true };
+});
+
 // O(log N) exact barcode scan lookup (matches Code Barre OR secondary Référence EAN; AZERTY + Arabic-digit safe)
 ipcMain.handle("get-product-by-barcode", async (event, rawCode) => {
     const raw = (rawCode || '').trim();
@@ -815,9 +936,15 @@ ipcMain.handle("get-product-by-barcode", async (event, rawCode) => {
     const normalized = normalizeScannedBarcode(raw, 1);
     const candidates = normalized && normalized !== raw ? [normalized, raw] : [raw];
     for (const code of candidates) {
-        const byBarcode = await prisma.product.findUnique({ where: { barcode: code } });
+        const byBarcode = await prisma.product.findUnique({
+            where: { barcode: code },
+            include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } }
+        });
         if (byBarcode) return byBarcode;
-        const byRef = await prisma.product.findFirst({ where: { description: code } });
+        const byRef = await prisma.product.findFirst({
+            where: { description: code },
+            include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } }
+        });
         if (byRef) return byRef;
     }
     return null;
@@ -1373,10 +1500,69 @@ ipcMain.handle("create-sale", async (event, data) => {
             include: { items: { include: { product: true } }, customer: true },
         });
 
+        const promotedBatches = [];
         for (const item of preparedItems) {
-            if (item.currentStock > 0) {
-                const nextStock = Math.max(0, roundMoney(item.currentStock - item.quantity));
-                await tx.product.update({ where: { id: item.productId }, data: { stock: nextStock } });
+            const prodNow = await tx.product.findUnique({
+                where: { id: item.productId },
+                include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
+            });
+            if (!prodNow) continue;
+
+            if (prodNow.stock > 0 || (prodNow.batches && prodNow.batches.length > 0)) {
+                const rawRemaining = roundMoney(Number(prodNow.stock || 0) - item.quantity);
+                if (rawRemaining > 0) {
+                    await tx.product.update({
+                        where: { id: prodNow.id },
+                        data: { stock: rawRemaining },
+                    });
+                } else if (prodNow.batches && prodNow.batches.length > 0) {
+                    // Option 1 Automatic FIFO Promotion:
+                    // Active shelf stock reached 0 -> promote next queued StockBatch seamlessly!
+                    let overflow = Math.max(0, roundMoney(-rawRemaining));
+                    let promoted = null;
+                    for (const batch of prodNow.batches) {
+                        const batchRem = roundMoney(Number(batch.remainingQty || 0) - overflow);
+                        await tx.stockBatch.delete({ where: { id: batch.id } });
+                        if (batchRem > 0) {
+                            promoted = {
+                                costPrice: batch.costPrice,
+                                sellingPrice: batch.sellingPrice,
+                                stock: batchRem,
+                            };
+                            overflow = 0;
+                            break;
+                        } else {
+                            promoted = {
+                                costPrice: batch.costPrice,
+                                sellingPrice: batch.sellingPrice,
+                                stock: 0,
+                            };
+                            overflow = Math.max(0, roundMoney(-batchRem));
+                        }
+                    }
+                    if (promoted) {
+                        await tx.product.update({
+                            where: { id: prodNow.id },
+                            data: {
+                                stock: promoted.stock,
+                                costPrice: promoted.costPrice,
+                                sellingPrice: promoted.sellingPrice,
+                            },
+                        });
+                        promotedBatches.push({
+                            productId: prodNow.id,
+                            productName: prodNow.name,
+                            newCostPrice: promoted.costPrice,
+                            newSellingPrice: promoted.sellingPrice,
+                            newStock: promoted.stock,
+                        });
+                    }
+                } else {
+                    await tx.product.update({
+                        where: { id: prodNow.id },
+                        data: { stock: 0 },
+                    });
+                }
             }
         }
 
@@ -1392,7 +1578,7 @@ ipcMain.handle("create-sale", async (event, data) => {
             });
         }
 
-        return sale;
+        return { ...sale, promotedBatches };
     });
 });
 
@@ -1895,7 +2081,7 @@ ipcMain.handle("get-extended-reports", async () => {
     return { topProducts, paymentMethods };
 });
 
-// GET SUPPLIERS — includes purchases & audited facture items (with live product price refs)
+// GET SUPPLIERS — includes purchases & audited facture items (with live product stock/price refs)
 ipcMain.handle("get-suppliers", async () => {
     return await prisma.supplier.findMany({
         include: {
@@ -1905,9 +2091,12 @@ ipcMain.handle("get-suppliers", async () => {
                     items: {
                         orderBy: { id: 'asc' },
                         include: {
-                            product: { select: { id: true, costPrice: true, sellingPrice: true } }
+                            product: {
+                                select: { id: true, costPrice: true, sellingPrice: true, stock: true }
+                            }
                         }
-                    }
+                    },
+                    batches: true
                 }
             }
         }
@@ -1916,10 +2105,8 @@ ipcMain.handle("get-suppliers", async () => {
 ipcMain.handle("create-supplier", async (event, data) => await prisma.supplier.create({ data }));
 ipcMain.handle("add-purchase", async (event, data) => await prisma.purchase.create({ data }));
 
-// SUPPLIER FACTURE VERIFICATION & PRICE AUDIT
-// HARD CONSTRAINT: Strictly updates ONLY costPrice and sellingPrice on modified products.
-// NEVER mutates Product.stock to avoid double-counting when the owner updates stock manually.
-ipcMain.handle("save-supplier-facture", async (event, payload) => {
+// --- SHARED 3-CASE AUTOMATIC STOCK & FIFO BATCH ENGINE FOR SUPPLIER FACTURES ---
+function normalizeFacturePayload(payload) {
     const supplierId = parseInt(payload?.supplierId, 10);
     if (!Number.isInteger(supplierId)) {
         throw new Error("Fournisseur invalide / مورد غير صالح");
@@ -1934,6 +2121,7 @@ ipcMain.handle("save-supplier-facture", async (event, payload) => {
     const status = ['PAID', 'PARTIAL', 'UNPAID'].includes(payload?.status) ? payload.status : 'UNPAID';
     const invoiceNumber = payload?.invoiceNumber ? String(payload.invoiceNumber).trim() : null;
     const userId = payload?.userId ? parseInt(payload.userId, 10) : null;
+    const updateStock = payload?.updateStock !== false; // Default ON
 
     const normalizedItems = [];
     let computedSubtotal = 0;
@@ -1971,6 +2159,7 @@ ipcMain.handle("save-supplier-facture", async (event, payload) => {
             newSellingPrice,
             priceVariance,
             applyPriceUpdate: Boolean(row?.applyPriceUpdate),
+            priceStrategy: row?.priceStrategy === 'IMMEDIATE' ? 'IMMEDIATE' : 'FIFO',
         });
     }
 
@@ -1987,94 +2176,210 @@ ipcMain.handle("save-supplier-facture", async (event, payload) => {
         paidAmount = Math.min(netTotal, Math.max(0, roundMoney(Number(payload?.paidAmount) || 0)));
     }
 
-    return await prisma.$transaction(async (tx) => {
-        let updatedPriceCount = 0;
-        const itemsToCreate = [];
+    return {
+        supplierId,
+        discount,
+        parsedPaperTotal,
+        status,
+        invoiceNumber,
+        userId,
+        updateStock,
+        normalizedItems,
+        netTotal,
+        paidAmount,
+    };
+}
 
-        for (const item of normalizedItems) {
-            let applied = false;
-            if (item.applyPriceUpdate && item.productId) {
-                const existingProd = await tx.product.findUnique({ where: { id: item.productId } });
-                if (existingProd) {
-                    // STRICT FIELD WHITELIST — NEVER include `stock` here!
-                    const priceOnlyData = {};
-                    if (
-                        Number.isFinite(item.invoiceUnitCost) &&
-                        item.invoiceUnitCost >= 0 &&
-                        Math.abs(item.invoiceUnitCost - Number(existingProd.costPrice || 0)) > 0.001
-                    ) {
-                        priceOnlyData.costPrice = item.invoiceUnitCost;
-                    }
-                    if (
-                        item.newSellingPrice !== null &&
-                        Number.isFinite(item.newSellingPrice) &&
-                        item.newSellingPrice >= 0 &&
-                        Math.abs(item.newSellingPrice - Number(existingProd.sellingPrice || 0)) > 0.001
-                    ) {
-                        priceOnlyData.sellingPrice = item.newSellingPrice;
-                    }
-                    if (Object.keys(priceOnlyData).length > 0) {
+// Reverses any unconsumed FIFO StockBatches & direct stockAdded created by a prior facture (for clean Modify / Delete)
+async function rollbackFactureStockInTx(tx, purchaseId) {
+    await tx.stockBatch.deleteMany({ where: { purchaseId } });
+    const oldItems = await tx.purchaseItem.findMany({ where: { purchaseId } });
+    for (const oldItem of oldItems) {
+        const added = Number(oldItem.stockAdded || 0);
+        if (oldItem.productId && added > 0) {
+            const prod = await tx.product.findUnique({ where: { id: oldItem.productId } });
+            if (prod) {
+                const revertedStock = Math.max(0, roundMoney(Number(prod.stock || 0) - added));
+                await tx.product.update({ where: { id: prod.id }, data: { stock: revertedStock } });
+            }
+        }
+    }
+}
+
+// Executes the exact 3-case mathematical rule automatically per facture line item
+async function applyFactureLinesInTx(tx, purchaseId, normalizedItems, updateStock) {
+    let updatedPriceCount = 0;
+    let directStockCount = 0;
+    let queuedBatchCount = 0;
+    const itemsToCreate = [];
+
+    for (const item of normalizedItems) {
+        let applied = false;
+        let stockAction = 'NONE';
+        let stockAdded = 0;
+
+        if (item.productId) {
+            const existingProd = await tx.product.findUnique({ where: { id: item.productId } });
+            if (existingProd) {
+                const curStock = Number(existingProd.stock || 0);
+                const curCost = roundMoney(Number(existingProd.costPrice || 0));
+                const curSell = roundMoney(Number(existingProd.sellingPrice || 0));
+                const nextCost = Number.isFinite(item.invoiceUnitCost) && item.invoiceUnitCost >= 0 ? item.invoiceUnitCost : curCost;
+                const nextSell = item.newSellingPrice !== null && Number.isFinite(item.newSellingPrice) && item.newSellingPrice >= 0
+                    ? item.newSellingPrice
+                    : curSell;
+
+                const costChanged = Math.abs(nextCost - curCost) > 0.001;
+                const sellChanged = Math.abs(nextSell - curSell) > 0.001;
+                const priceChanged = costChanged || sellChanged;
+
+                if (updateStock) {
+                    if (curStock <= 0) {
+                        // CASE 1: Old stock <= 0 -> Add quantity directly & update prices immediately (no batch needed)
+                        const updateData = { stock: roundMoney(Math.max(0, curStock) + item.totalUnits) };
+                        if (costChanged && (item.applyPriceUpdate || curCost === 0)) {
+                            updateData.costPrice = nextCost;
+                        }
+                        if (sellChanged && (item.applyPriceUpdate || curSell === 0)) {
+                            updateData.sellingPrice = nextSell;
+                        }
+                        await tx.product.update({ where: { id: existingProd.id }, data: updateData });
+                        stockAction = 'DIRECT_RESTOCK';
+                        stockAdded = item.totalUnits;
+                        directStockCount++;
+                        if (updateData.costPrice !== undefined || updateData.sellingPrice !== undefined) {
+                            updatedPriceCount++;
+                            applied = true;
+                        }
+                    } else if (!priceChanged || !item.applyPriceUpdate) {
+                        // CASE 2: Old stock > 0 & prices unchanged -> Add quantity directly (e.g. 50 + 20 = 70)
                         await tx.product.update({
                             where: { id: existingProd.id },
-                            data: priceOnlyData,
+                            data: { stock: roundMoney(curStock + item.totalUnits) },
                         });
+                        stockAction = 'DIRECT_ADD';
+                        stockAdded = item.totalUnits;
+                        directStockCount++;
+                    } else if (item.priceStrategy === 'IMMEDIATE') {
+                        // CASE 3 Override: Owner explicitly chose immediate reprice
+                        await tx.product.update({
+                            where: { id: existingProd.id },
+                            data: {
+                                stock: roundMoney(curStock + item.totalUnits),
+                                costPrice: nextCost,
+                                sellingPrice: nextSell,
+                            },
+                        });
+                        stockAction = 'IMMEDIATE_REPRICE';
+                        stockAdded = item.totalUnits;
+                        directStockCount++;
                         updatedPriceCount++;
                         applied = true;
+                    } else {
+                        // CASE 3 Default (FIFO Queue): Old stock > 0 & price changed ->
+                        // Keep active shelf at old price until depleted; queue new batch in StockBatch!
+                        await tx.stockBatch.create({
+                            data: {
+                                productId: existingProd.id,
+                                purchaseId,
+                                initialQty: item.totalUnits,
+                                remainingQty: item.totalUnits,
+                                costPrice: nextCost,
+                                sellingPrice: nextSell,
+                            },
+                        });
+                        stockAction = 'FIFO_BATCH';
+                        stockAdded = 0;
+                        queuedBatchCount++;
+                        applied = true;
                     }
+                } else if (item.applyPriceUpdate && priceChanged) {
+                    // updateStock unchecked: price-only update
+                    const priceOnlyData = {};
+                    if (costChanged) priceOnlyData.costPrice = nextCost;
+                    if (sellChanged) priceOnlyData.sellingPrice = nextSell;
+                    await tx.product.update({ where: { id: existingProd.id }, data: priceOnlyData });
+                    stockAction = 'PRICE_ONLY';
+                    updatedPriceCount++;
+                    applied = true;
                 }
             }
-
-            itemsToCreate.push({
-                productId: item.productId,
-                productName: item.productName,
-                barcode: item.barcode,
-                mode: item.mode,
-                quantity: item.quantity,
-                unitsPerPack: item.unitsPerPack,
-                totalUnits: item.totalUnits,
-                previousCostPrice: item.previousCostPrice,
-                invoiceUnitCost: item.invoiceUnitCost,
-                invoiceLinePrice: item.invoiceLinePrice,
-                lineTotal: item.lineTotal,
-                newSellingPrice: item.newSellingPrice,
-                priceVariance: item.priceVariance,
-                pricesApplied: applied,
-            });
         }
 
-        const purchase = await tx.purchase.create({
+        itemsToCreate.push({
+            purchaseId,
+            productId: item.productId,
+            productName: item.productName,
+            barcode: item.barcode,
+            mode: item.mode,
+            quantity: item.quantity,
+            unitsPerPack: item.unitsPerPack,
+            totalUnits: item.totalUnits,
+            previousCostPrice: item.previousCostPrice,
+            invoiceUnitCost: item.invoiceUnitCost,
+            invoiceLinePrice: item.invoiceLinePrice,
+            lineTotal: item.lineTotal,
+            newSellingPrice: item.newSellingPrice,
+            priceVariance: item.priceVariance,
+            pricesApplied: applied,
+            stockAction,
+            stockAdded,
+        });
+    }
+
+    if (itemsToCreate.length > 0) {
+        await tx.purchaseItem.createMany({ data: itemsToCreate });
+    }
+
+    return { updatedPriceCount, directStockCount, queuedBatchCount, itemsCount: itemsToCreate.length };
+}
+
+// SAVE NEW SUPPLIER FACTURE (3-Case Auto Stock + FIFO Batch Engine)
+ipcMain.handle("save-supplier-facture", async (event, payload) => {
+    const parsed = normalizeFacturePayload(payload);
+
+    return await prisma.$transaction(async (tx) => {
+        const createdPurchase = await tx.purchase.create({
             data: {
-                supplierId,
-                totalAmount: netTotal,
-                paperTotal: parsedPaperTotal,
-                discount,
-                paidAmount,
-                status,
-                invoiceNumber,
-                items: itemsToCreate.length > 0 ? { create: itemsToCreate } : undefined,
+                supplierId: parsed.supplierId,
+                totalAmount: parsed.netTotal,
+                paperTotal: parsed.parsedPaperTotal,
+                discount: parsed.discount,
+                paidAmount: parsed.paidAmount,
+                status: parsed.status,
+                invoiceNumber: parsed.invoiceNumber,
+                updateStock: parsed.updateStock,
             },
-            include: { items: true },
+        });
+
+        const summary = await applyFactureLinesInTx(
+            tx,
+            createdPurchase.id,
+            parsed.normalizedItems,
+            parsed.updateStock
+        );
+
+        const purchase = await tx.purchase.findUnique({
+            where: { id: createdPurchase.id },
+            include: { items: true, batches: true },
         });
 
         await tx.auditLog.create({
             data: {
                 action: 'SUPPLIER_FACTURE_AUDIT',
-                details: `BL ${invoiceNumber || '#' + purchase.id} | Total: ${netTotal} DA | Articles: ${itemsToCreate.length} | Prix mis à jour: ${updatedPriceCount} (stock inchangé)`,
-                userId: Number.isInteger(userId) ? userId : null,
+                details: `BL ${parsed.invoiceNumber || '#' + purchase.id} | Total: ${parsed.netTotal} DA | Articles: ${summary.itemsCount} | Stock direct: ${summary.directStockCount} | Lots FIFO: ${summary.queuedBatchCount} | Prix MAJ: ${summary.updatedPriceCount}`,
+                userId: Number.isInteger(parsed.userId) ? parsed.userId : null,
             },
         });
 
-        return { purchase, updatedPriceCount };
+        return { purchase, ...summary };
     });
 });
 
-// UPDATE EXISTING SUPPLIER FACTURE (Re-open, add/remove items, edit totals/prices)
-// HARD CONSTRAINT: Strictly updates ONLY costPrice and sellingPrice — NEVER touches Product.stock!
+// UPDATE EXISTING SUPPLIER FACTURE (Clean stock/batch rollback + re-apply 3-case engine — zero double-counting!)
 ipcMain.handle("update-supplier-facture", async (event, payload) => {
     const purchaseId = parseInt(payload?.id, 10);
-    const supplierId = parseInt(payload?.supplierId, 10);
     if (!Number.isInteger(purchaseId)) throw new Error("Facture invalide");
-    if (!Number.isInteger(supplierId)) throw new Error("Fournisseur invalide / مورد غير صالح");
 
     const existingPurchase = await prisma.purchase.findUnique({ where: { id: purchaseId } });
     if (!existingPurchase) throw new Error("Facture introuvable");
@@ -2082,153 +2387,51 @@ ipcMain.handle("update-supplier-facture", async (event, payload) => {
         throw new Error("Les versements ne peuvent pas être modifiés comme facture");
     }
 
-    const rawItems = Array.isArray(payload?.items) ? payload.items : [];
-    const discount = Math.max(0, roundMoney(Number(payload?.discount) || 0));
-    const parsedPaperTotal =
-        payload?.paperTotal !== null && payload?.paperTotal !== undefined && payload?.paperTotal !== ''
-            ? roundMoney(Math.max(0, Number(payload.paperTotal) || 0))
-            : null;
-    const status = ['PAID', 'PARTIAL', 'UNPAID'].includes(payload?.status) ? payload.status : 'UNPAID';
-    const invoiceNumber = payload?.invoiceNumber ? String(payload.invoiceNumber).trim() : null;
-    const userId = payload?.userId ? parseInt(payload.userId, 10) : null;
-
-    const normalizedItems = [];
-    let computedSubtotal = 0;
-
-    for (const row of rawItems) {
-        const mode = row?.mode === 'PACK' ? 'PACK' : 'UNIT';
-        const qty = Math.max(0.01, Number(row?.quantity) || 0);
-        const unitsPerPack = mode === 'PACK' ? Math.max(1, Number(row?.unitsPerPack) || 1) : 1;
-        const totalUnits = roundMoney(qty * unitsPerPack);
-        const invoiceLinePrice = Math.max(0, roundMoney(Number(row?.invoiceLinePrice) || 0));
-        const invoiceUnitCost = mode === 'PACK'
-            ? roundMoney(invoiceLinePrice / unitsPerPack)
-            : invoiceLinePrice;
-        const lineTotal = roundMoney(qty * invoiceLinePrice);
-        const previousCostPrice = Math.max(0, roundMoney(Number(row?.previousCostPrice) || 0));
-        const newSellingPrice =
-            row?.newSellingPrice !== null && row?.newSellingPrice !== undefined && row?.newSellingPrice !== ''
-                ? Math.max(0, roundMoney(Number(row.newSellingPrice) || 0))
-                : null;
-        const priceVariance = roundMoney((invoiceUnitCost - previousCostPrice) * totalUnits);
-
-        computedSubtotal = roundMoney(computedSubtotal + lineTotal);
-        normalizedItems.push({
-            productId: row?.productId ? parseInt(row.productId, 10) : null,
-            productName: String(row?.productName || 'Article').trim(),
-            barcode: row?.barcode ? String(row.barcode).trim() : null,
-            mode,
-            quantity: qty,
-            unitsPerPack,
-            totalUnits,
-            previousCostPrice,
-            invoiceUnitCost,
-            invoiceLinePrice,
-            lineTotal,
-            newSellingPrice,
-            priceVariance,
-            applyPriceUpdate: Boolean(row?.applyPriceUpdate),
-        });
-    }
-
-    const baseTotal = parsedPaperTotal !== null && parsedPaperTotal > 0 ? parsedPaperTotal : computedSubtotal;
-    const netTotal = roundMoney(Math.max(0, baseTotal - discount));
-    if (netTotal <= 0 && normalizedItems.length === 0) {
-        throw new Error("Veuillez saisir le total facture ou scanner au moins un article");
-    }
-
-    let paidAmount = 0;
-    if (status === 'PAID') {
-        paidAmount = netTotal;
-    } else if (status === 'PARTIAL') {
-        paidAmount = Math.min(netTotal, Math.max(0, roundMoney(Number(payload?.paidAmount) || 0)));
-    }
+    const parsed = normalizeFacturePayload(payload);
 
     return await prisma.$transaction(async (tx) => {
-        let updatedPriceCount = 0;
-        const itemsToCreate = [];
-
-        for (const item of normalizedItems) {
-            let applied = false;
-            if (item.applyPriceUpdate && item.productId) {
-                const existingProd = await tx.product.findUnique({ where: { id: item.productId } });
-                if (existingProd) {
-                    // STRICT FIELD WHITELIST — NEVER include `stock` here!
-                    const priceOnlyData = {};
-                    if (
-                        Number.isFinite(item.invoiceUnitCost) &&
-                        item.invoiceUnitCost >= 0 &&
-                        Math.abs(item.invoiceUnitCost - Number(existingProd.costPrice || 0)) > 0.001
-                    ) {
-                        priceOnlyData.costPrice = item.invoiceUnitCost;
-                    }
-                    if (
-                        item.newSellingPrice !== null &&
-                        Number.isFinite(item.newSellingPrice) &&
-                        item.newSellingPrice >= 0 &&
-                        Math.abs(item.newSellingPrice - Number(existingProd.sellingPrice || 0)) > 0.001
-                    ) {
-                        priceOnlyData.sellingPrice = item.newSellingPrice;
-                    }
-                    if (Object.keys(priceOnlyData).length > 0) {
-                        await tx.product.update({
-                            where: { id: existingProd.id },
-                            data: priceOnlyData,
-                        });
-                        updatedPriceCount++;
-                        applied = true;
-                    }
-                }
-            }
-
-            itemsToCreate.push({
-                productId: item.productId,
-                productName: item.productName,
-                barcode: item.barcode,
-                mode: item.mode,
-                quantity: item.quantity,
-                unitsPerPack: item.unitsPerPack,
-                totalUnits: item.totalUnits,
-                previousCostPrice: item.previousCostPrice,
-                invoiceUnitCost: item.invoiceUnitCost,
-                invoiceLinePrice: item.invoiceLinePrice,
-                lineTotal: item.lineTotal,
-                newSellingPrice: item.newSellingPrice,
-                priceVariance: item.priceVariance,
-                pricesApplied: applied,
-            });
-        }
-
+        await rollbackFactureStockInTx(tx, purchaseId);
         await tx.purchaseItem.deleteMany({ where: { purchaseId } });
 
-        const purchase = await tx.purchase.update({
+        await tx.purchase.update({
             where: { id: purchaseId },
             data: {
-                supplierId,
-                totalAmount: netTotal,
-                paperTotal: parsedPaperTotal,
-                discount,
-                paidAmount,
-                status,
-                invoiceNumber,
-                items: itemsToCreate.length > 0 ? { create: itemsToCreate } : undefined,
+                supplierId: parsed.supplierId,
+                totalAmount: parsed.netTotal,
+                paperTotal: parsed.parsedPaperTotal,
+                discount: parsed.discount,
+                paidAmount: parsed.paidAmount,
+                status: parsed.status,
+                invoiceNumber: parsed.invoiceNumber,
+                updateStock: parsed.updateStock,
             },
-            include: { items: true },
+        });
+
+        const summary = await applyFactureLinesInTx(
+            tx,
+            purchaseId,
+            parsed.normalizedItems,
+            parsed.updateStock
+        );
+
+        const purchase = await tx.purchase.findUnique({
+            where: { id: purchaseId },
+            include: { items: true, batches: true },
         });
 
         await tx.auditLog.create({
             data: {
                 action: 'SUPPLIER_FACTURE_UPDATE',
-                details: `Modification BL ${invoiceNumber || '#' + purchase.id} | ${existingPurchase.totalAmount} DA -> ${netTotal} DA | Articles: ${itemsToCreate.length} | Prix MAJ: ${updatedPriceCount} (stock inchangé)`,
-                userId: Number.isInteger(userId) ? userId : null,
+                details: `Modification BL ${parsed.invoiceNumber || '#' + purchase.id} | ${existingPurchase.totalAmount} DA -> ${parsed.netTotal} DA | Stock direct: ${summary.directStockCount} | Lots FIFO: ${summary.queuedBatchCount}`,
+                userId: Number.isInteger(parsed.userId) ? parsed.userId : null,
             },
         });
 
-        return { purchase, updatedPriceCount };
+        return { purchase, ...summary };
     });
 });
 
-// DELETE PURCHASE / FACTURE (Cascade deletes PurchaseItem rows; NEVER modifies Product.stock)
+// DELETE PURCHASE / FACTURE (Reverses stock/unconsumed FIFO batches created by this facture!)
 ipcMain.handle("delete-purchase", async (event, arg) => {
     const id = parseInt(typeof arg === 'object' ? arg.id : arg, 10);
     const userId = typeof arg === 'object' && arg.userId ? parseInt(arg.userId, 10) : null;
@@ -2241,6 +2444,9 @@ ipcMain.handle("delete-purchase", async (event, arg) => {
     if (!existing) return { success: false };
 
     await prisma.$transaction(async (tx) => {
+        if (existing.status !== 'PAYMENT') {
+            await rollbackFactureStockInTx(tx, id);
+        }
         await tx.purchaseItem.deleteMany({ where: { purchaseId: id } });
         await tx.purchase.delete({ where: { id } });
         await tx.auditLog.create({

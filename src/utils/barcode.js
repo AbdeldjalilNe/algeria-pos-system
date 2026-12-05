@@ -56,3 +56,41 @@ export function normalizeScannedBarcode(raw, { minLengthForSearch = 1 } = {}) {
   return str;
 }
 
+/**
+ * Live input sanitizer for POS / Inventory / Barcodes / Suppliers scan fields.
+ * Converts Arabic-Indic digits immediately and converts French AZERTY top-row barcode
+ * bursts (e.g. `&é""'(-è_çà`) to ASCII digits in real time once >= 4 barcode chars are present,
+ * including optional `N*` multiplier prefix (e.g. `6*&é"'(-`).
+ * Normal French/Arabic search words (e.g. `café`, `après-rasage`) are left completely untouched.
+ */
+export function normalizeLiveBarcodeInput(raw) {
+  if (raw === null || raw === undefined) return '';
+  const str = String(raw);
+  if (!str) return '';
+
+  // Support optional pre-scan multiplier prefix like `6*&é"'(-`
+  const multMatch = /^(\s*[1-9][0-9]{0,3}\*)(.*)$/.exec(str);
+  if (multMatch) {
+    const prefix = multMatch[1];
+    const rest = multMatch[2];
+    const cleanRest = normalizeScannedBarcode(rest, { minLengthForSearch: 3 });
+    return prefix + cleanRest;
+  }
+
+  // Always normalize Arabic-Indic digits immediately
+  const arabicFixed = str
+    .replace(/[\u0660-\u0669]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/[\u06F0-\u06F9]/g, (ch) => String(ch.charCodeAt(0) - 0x06F0));
+
+  const trimmed = arabicFixed.trim();
+  if (
+    trimmed.length >= 3 &&
+    PURE_AZERTY_BARCODE_RE.test(trimmed) &&
+    HAS_AZERTY_SYMBOL_RE.test(trimmed)
+  ) {
+    return normalizeScannedBarcode(trimmed, { minLengthForSearch: 3 });
+  }
+
+  return arabicFixed;
+}
+

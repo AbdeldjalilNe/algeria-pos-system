@@ -25,7 +25,7 @@ import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import ProductThumb from '../ui/ProductThumb';
-import { normalizeScannedBarcode } from '../../utils/barcode';
+import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 
 const ARABIC_INDIC_DIGIT_RE = /[\u0660-\u0669\u06F0-\u06F9]/;
@@ -122,6 +122,7 @@ export default function PosView() {
   const [creditModalError, setCreditModalError] = useState('');
   const [printReceipt, setPrintReceipt] = useState(true);
   const [scanToast, setScanToast] = useState('');
+  const [fifoAlerts, setFifoAlerts] = useState([]);
   const [qtyDrafts, setQtyDrafts] = useState({});
   const [lastScannedProductId, setLastScannedProductId] = useState(null);
 
@@ -666,6 +667,11 @@ export default function PosView() {
 
           const result = await window.electronAPI.createSale(saleData);
 
+          if (result?.promotedBatches?.length > 0) {
+            setFifoAlerts(result.promotedBatches);
+            setTimeout(() => setFifoAlerts([]), 12000);
+          }
+
           if (printReceipt && result) {
             window.dispatchEvent(
               new CustomEvent('trigger-print', {
@@ -1066,6 +1072,9 @@ export default function PosView() {
       }
     }
 
+    if (normalizedCode && normalizedCode !== searchTerm.trim()) {
+      setSearchTerm(normalizedCode);
+    }
     showToast(
       tr(
         `الباركود "${normalizedCode || trimmed}" غير موجود`,
@@ -1073,6 +1082,7 @@ export default function PosView() {
         `Barcode "${normalizedCode || trimmed}" not found`
       )
     );
+    focusScanBar(true);
   };
 
   // Visual product card renderer across all 3 sizes (Compact | Moyen | Grand)
@@ -1193,7 +1203,7 @@ export default function PosView() {
                 'Scan barcode or search (e.g. 6* then scan for qty)...'
               )}
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => setSearchTerm(normalizeLiveBarcodeInput(e.target.value))}
               onKeyDown={handleSearchKeyDown}
             />
             {activeMultiplier > 1 ? (
@@ -1249,6 +1259,30 @@ export default function PosView() {
         {scanToast && (
           <div className="mx-3 mt-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-amber-700 dark:text-amber-300 text-xs font-bold">
             {scanToast}
+          </div>
+        )}
+
+        {fifoAlerts.length > 0 && (
+          <div className="mx-3 mt-2 px-3.5 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-500/15 border-2 border-blue-400 dark:border-blue-500/40 text-blue-800 dark:text-blue-200 text-xs font-bold space-y-1">
+            {fifoAlerts.map((b) => (
+              <div key={b.productId} className="flex items-center justify-between gap-2">
+                <span>
+                  🔄{' '}
+                  {tr(
+                    `تم تفعيل الدفعة الجديدة: "${b.productName}" أصبح بسعر ${b.newSellingPrice} ${currency} (المخزون: ${b.newStock}) — لا تنسَ تحديث بطاقة السعر!`,
+                    `Nouveau lot activé : « ${b.productName} » passe à ${b.newSellingPrice} ${currency} (Stock : ${b.newStock}) — pensez à changer l’étiquette !`,
+                    `New FIFO batch active: "${b.productName}" is now ${b.newSellingPrice} ${currency} (Stock: ${b.newStock}) — update shelf tag!`
+                  )}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setFifoAlerts((prev) => prev.filter((x) => x.productId !== b.productId))}
+                  className="px-1.5 py-0.5 rounded bg-blue-200/70 dark:bg-blue-800/70 text-[10px] font-black shrink-0"
+                >
+                  ×
+                </button>
+              </div>
+            ))}
           </div>
         )}
 

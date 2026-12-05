@@ -14,6 +14,15 @@
 }
 
 @layer base {
+  /* High-contrast Light Mode palette for bright / uncalibrated / non-GPU monitors */
+  :root:not(.dark) {
+    --color-slate-50: #e7edf5;
+    --color-slate-100: #d9e2ee;
+    --color-slate-200: #b2c0d3;
+    --color-slate-300: #8fa2bc;
+    --color-slate-400: #64748b;
+  }
+
   body {
     @apply text-slate-900 bg-slate-50 antialiased overflow-hidden font-body;
   }

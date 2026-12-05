@@ -11,13 +11,15 @@ import {
   Pin,
   Check,
   X,
+  Layers,
+  Zap,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import AddProductModal from './AddProductModal';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
-import { normalizeScannedBarcode } from '../../utils/barcode';
+import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 
 const PAGE_SIZE = 50;
@@ -44,6 +46,8 @@ export default function InventoryView() {
   const [savedFlashId, setSavedFlashId] = useState(null);
   const [statusToast, setStatusToast] = useState('');
   const [previewProduct, setPreviewProduct] = useState(null);
+  const [batchModalProduct, setBatchModalProduct] = useState(null);
+  const [batchActionBusy, setBatchActionBusy] = useState(false);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
@@ -230,7 +234,7 @@ export default function InventoryView() {
   );
 
   // Global capture-phase HID barcode scanner + Layer-3 burst rescue inside inline numeric inputs
-  const anyModalOpen = Boolean(isModalOpen || confirmConfig.isOpen || dialogConfig.isOpen || previewProduct);
+  const anyModalOpen = Boolean(isModalOpen || confirmConfig.isOpen || dialogConfig.isOpen || previewProduct || batchModalProduct);
   useBarcodeScanner({
     enabled: !anyModalOpen,
     onScan: (code) => {
@@ -306,6 +310,51 @@ export default function InventoryView() {
       );
     } catch (err) {
       showToast(err.message || t('error'));
+    }
+  };
+
+  const handlePromoteBatchNow = async (batchId) => {
+    if (!isAdmin || !window.electronAPI?.promoteStockBatch || batchActionBusy) return;
+    setBatchActionBusy(true);
+    try {
+      const updated = await window.electronAPI.promoteStockBatch({ batchId, userId: user?.id || null });
+      setProducts((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+      setBatchModalProduct(updated.batches?.length > 0 ? updated : null);
+      showToast(
+        tr(
+          `تم تفعيل الدفعة لـ "${updated.name}" (${updated.sellingPrice} ${currency}) ✓`,
+          `Lot activé pour « ${updated.name} » (${updated.sellingPrice} ${currency}) ✓`,
+          `Activated FIFO batch for "${updated.name}" (${updated.sellingPrice} ${currency}) ✓`
+        )
+      );
+      window.dispatchEvent(new CustomEvent('sales-updated'));
+    } catch (err) {
+      showToast(err.message || t('error'));
+    } finally {
+      setBatchActionBusy(false);
+    }
+  };
+
+  const handleDeleteBatch = async (productId, batchId) => {
+    if (!isAdmin || !window.electronAPI?.deleteStockBatch || batchActionBusy) return;
+    setBatchActionBusy(true);
+    try {
+      await window.electronAPI.deleteStockBatch({ batchId, userId: user?.id || null });
+      setProducts((prev) =>
+        prev.map((p) =>
+          p.id === productId ? { ...p, batches: (p.batches || []).filter((b) => b.id !== batchId) } : p
+        )
+      );
+      setBatchModalProduct((cur) => {
+        if (!cur || cur.id !== productId) return cur;
+        const nextBatches = (cur.batches || []).filter((b) => b.id !== batchId);
+        return nextBatches.length > 0 ? { ...cur, batches: nextBatches } : null;
+      });
+      showToast(tr('تم حذف الدفعة المعلقة', 'Lot en attente supprimé', 'Queued batch deleted'));
+    } catch (err) {
+      showToast(err.message || t('error'));
+    } finally {
+      setBatchActionBusy(false);
     }
   };
 
@@ -473,7 +522,7 @@ export default function InventoryView() {
               className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg ps-10 pe-12 p-2.5 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
               placeholder={t('search_product')}
               value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
+              onChange={(e) => setSearchTerm(normalizeLiveBarcodeInput(e.target.value))}
               onKeyDown={handleBarcodeEnter}
             />
             <kbd className="absolute end-2.5 top-3 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500">
@@ -630,7 +679,7 @@ export default function InventoryView() {
                         )}
                       </td>
 
-                      {/* Stock Quantity (Inline Editable on Active Row) */}
+                      {/* Stock Quantity (Inline Editable on Active Row + Queued FIFO Batch Badge) */}
                       <td className="p-3 text-sm font-mono" onClick={(e) => isInlineActive && e.stopPropagation()}>
                         {isInlineActive ? (
                           <input
@@ -648,16 +697,33 @@ export default function InventoryView() {
                             className="w-20 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-brand-500 text-slate-800 dark:text-white font-black text-sm outline-none shadow-xs"
                           />
                         ) : (
-                          <span
-                            className={`font-bold ${
-                              p.sellingPrice > 0 && p.stock <= p.alertStock
-                                ? 'text-red-600 dark:text-red-400 flex items-center gap-1'
-                                : 'text-slate-700 dark:text-slate-300'
-                            }`}
-                          >
-                            {p.stock}
-                            {p.sellingPrice > 0 && p.stock <= p.alertStock && <AlertTriangle className="w-3 h-3" />}
-                          </span>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className={`font-bold ${
+                                p.sellingPrice > 0 && p.stock <= p.alertStock
+                                  ? 'text-red-600 dark:text-red-400 flex items-center gap-1'
+                                  : 'text-slate-700 dark:text-slate-300'
+                              }`}
+                            >
+                              {p.stock}
+                              {p.sellingPrice > 0 && p.stock <= p.alertStock && <AlertTriangle className="w-3 h-3" />}
+                            </span>
+                            {Array.isArray(p.batches) && p.batches.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setBatchModalProduct(p);
+                                }}
+                                title={tr('عرض وإدارة الدفعات المعلقة (FIFO)', 'Voir / gérer les lots FIFO en attente', 'View / manage queued FIFO batches')}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-500/20 hover:bg-blue-200 dark:hover:bg-blue-500/30 text-blue-700 dark:text-blue-300 border border-blue-300 dark:border-blue-500/40 text-[10px] font-black font-sans transition-colors"
+                              >
+                                <Layers className="w-3 h-3" />
+                                +{p.batches.reduce((s, b) => s + Number(b.remainingQty || 0), 0)}{' '}
+                                {tr('في الانتظار', 'en attente', 'queued')} ({p.batches[0].sellingPrice} {currency})
+                              </button>
+                            )}
+                          </div>
                         )}
                       </td>
 
@@ -767,6 +833,106 @@ export default function InventoryView() {
           </div>
         </div>
       </div>
+
+      {/* Queued FIFO Stock Batches Management Modal */}
+      <Modal
+        isOpen={!!batchModalProduct}
+        onClose={() => setBatchModalProduct(null)}
+        title={
+          <span className="flex items-center gap-2">
+            <Layers className="w-5 h-5 text-blue-500" />
+            {tr('الدفعات المعلقة (نظام FIFO)', 'Lots FIFO en attente', 'Queued FIFO Stock Batches')}
+          </span>
+        }
+        size="lg"
+      >
+        {batchModalProduct && (
+          <div className="space-y-4">
+            <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="font-black text-slate-800 dark:text-white">{batchModalProduct.name}</p>
+                <p className="text-[11px] font-mono text-slate-400">{batchModalProduct.barcode || '---'}</p>
+              </div>
+              <div className="flex items-center gap-4 text-xs font-mono">
+                <div>
+                  <span className="block text-[10px] text-slate-400 font-sans">{tr('المخزون الحالي', 'Stock actif', 'Active Stock')}</span>
+                  <span className="font-black text-slate-800 dark:text-white text-sm">{batchModalProduct.stock} u</span>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-slate-400 font-sans">{tr('س. الشراء الحالي', 'Achat actif', 'Active Cost')}</span>
+                  <span className="font-bold text-slate-600 dark:text-slate-300">{batchModalProduct.costPrice} {currency}</span>
+                </div>
+                <div>
+                  <span className="block text-[10px] text-slate-400 font-sans">{tr('س. البيع الحالي', 'Vente active', 'Active Sell')}</span>
+                  <span className="font-black text-brand-600 dark:text-brand-400 text-sm">{batchModalProduct.sellingPrice} {currency}</span>
+                </div>
+              </div>
+            </div>
+
+            <p className="text-xs text-slate-500 dark:text-slate-400 font-semibold">
+              {tr(
+                'عندما ينفد المخزون الحالي (يصل إلى 0)، سيقوم البرنامج تلقائياً بتفعيل أول دفعة في الطابور وتحديث الأسعار.',
+                'Dès que le stock actif atteint 0, le logiciel active automatiquement le premier lot de la file et met à jour les prix.',
+                'As soon as active stock reaches 0, the app automatically activates the oldest queued batch and switches prices.'
+              )}
+            </p>
+
+            <div className="space-y-2.5">
+              {(batchModalProduct.batches || []).map((batch, idx) => (
+                <div
+                  key={batch.id}
+                  className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 flex flex-wrap items-center justify-between gap-3"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-black font-mono">
+                        #{idx + 1}
+                      </span>
+                      <span className="font-black font-mono text-sm text-slate-800 dark:text-white">
+                        +{batch.remainingQty} {tr('وحدة', 'unités', 'units')}
+                      </span>
+                      <span className="text-[11px] text-slate-400">
+                        {new Date(batch.createdAt).toLocaleDateString()}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-3 text-xs font-mono">
+                      <span className="text-slate-600 dark:text-slate-300">
+                        {tr('شراء:', 'Achat :', 'Cost:')} <strong>{batch.costPrice} {currency}</strong>
+                      </span>
+                      <span className="text-brand-600 dark:text-brand-400">
+                        {tr('بيع:', 'Vente :', 'Sell:')} <strong>{batch.sellingPrice} {currency}</strong>
+                      </span>
+                    </div>
+                  </div>
+
+                  {isAdmin && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={batchActionBusy}
+                        onClick={() => handlePromoteBatchNow(batch.id)}
+                        className="px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1 shadow-xs"
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        {tr('تفعيل الآن', 'Activer maintenant', 'Activate Now')}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={batchActionBusy}
+                        onClick={() => handleDeleteBatch(batchModalProduct.id, batch.id)}
+                        className="p-2 rounded-xl text-red-500 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors"
+                        title={t('delete')}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Photo Preview Lightbox Modal */}
       <Modal

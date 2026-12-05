@@ -18,7 +18,7 @@ const { execFileSync } = require('node:child_process');
 const { app, safeStorage } = require('electron');
 
 const TRIAL_HOURS = 24;
-const TRIAL_EPOCH = 'v1.1-24h';
+const TRIAL_EPOCH = 'v1.2-24h';
 const HOUR_MS = 60 * 60 * 1000;
 const TRIAL_MS = TRIAL_HOURS * HOUR_MS;
 

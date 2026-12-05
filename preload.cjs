@@ -7,6 +7,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getProductByBarcode: (barcode) => ipcRenderer.invoke('get-product-by-barcode', barcode),
   getPinnedProducts: () => ipcRenderer.invoke('get-pinned-products'),
   togglePinProduct: (data) => ipcRenderer.invoke('toggle-pin-product', data),
+  promoteStockBatch: (data) => ipcRenderer.invoke('promote-stock-batch', data),
+  deleteStockBatch: (data) => ipcRenderer.invoke('delete-stock-batch', data),
   getLowStockAlerts: () => ipcRenderer.invoke('get-low-stock-alerts'),
   getCategories: () => ipcRenderer.invoke('get-categories'),
   createProduct: (data) => ipcRenderer.invoke('create-product', data),

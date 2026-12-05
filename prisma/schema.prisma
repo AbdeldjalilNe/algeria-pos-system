@@ -36,6 +36,7 @@ model Product {
   category      Category?      @relation(fields: [categoryId], references: [id])
   saleItems     SaleItem[]
   purchaseItems PurchaseItem[]
+  batches       StockBatch[]
 
   @@index([name])
   @@index([description])
@@ -81,11 +82,13 @@ model Purchase {
   paidAmount    Float
   status        String
   invoiceNumber String?
+  updateStock   Boolean        @default(true)
   supplierId    Int
   createdAt     DateTime       @default(now())
   updatedAt     DateTime       @updatedAt
   supplier      Supplier       @relation(fields: [supplierId], references: [id])
   items         PurchaseItem[]
+  batches       StockBatch[]
 }
 
 model PurchaseItem {
@@ -105,9 +108,27 @@ model PurchaseItem {
   newSellingPrice   Float?
   priceVariance     Float    @default(0)
   pricesApplied     Boolean  @default(false)
+  stockAction       String   @default("NONE")
+  stockAdded        Float    @default(0)
   purchase          Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
   product           Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
 
+  @@index([purchaseId])
+}
+
+model StockBatch {
+  id           Int       @id @default(autoincrement())
+  productId    Int
+  purchaseId   Int?
+  initialQty   Float
+  remainingQty Float
+  costPrice    Float
+  sellingPrice Float
+  createdAt    DateTime  @default(now())
+  product      Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+  purchase     Purchase? @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+
+  @@index([productId, createdAt])
   @@index([purchaseId])
 }
 

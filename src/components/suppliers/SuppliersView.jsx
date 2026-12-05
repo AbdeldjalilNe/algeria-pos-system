@@ -9,7 +9,8 @@ import {
   AlertTriangle,
   CheckCircle2,
   ArrowLeft,
-  Lock,
+  Layers,
+  Zap,
   Barcode,
   Box,
   FileText,
@@ -22,7 +23,7 @@ import {
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import Modal from '../ui/Modal';
-import { normalizeScannedBarcode } from '../../utils/barcode';
+import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 
 function roundMoney(val) {
@@ -61,6 +62,7 @@ export default function SuppliersView() {
   const [discount, setDiscount] = useState('0');
   const [paidStatus, setPaidStatus] = useState('PAID');
   const [paidAmount, setPaidAmount] = useState('');
+  const [updateStock, setUpdateStock] = useState(true);
   const [factureItems, setFactureItems] = useState([]);
   const [savingFacture, setSavingFacture] = useState(false);
 
@@ -162,6 +164,7 @@ export default function SuppliersView() {
       }
       const stockCost = roundMoney(Number(product.costPrice) || 0);
       const stockSell = roundMoney(Number(product.sellingPrice) || 0);
+      const currentStock = Number(product.stock) || 0;
       return [
         ...prev,
         {
@@ -172,12 +175,14 @@ export default function SuppliersView() {
           mode: 'UNIT', // 'UNIT' | 'PACK'
           quantity: 1,
           unitsPerPack: 6,
+          currentStock,
           previousCostPrice: stockCost,
           originalSellingPrice: stockSell,
           invoiceLinePrice: stockCost,
           newSellingPrice: stockSell,
           applyPriceUpdate: false,
           userToggledApply: false,
+          priceStrategy: 'FIFO', // 'FIFO' | 'IMMEDIATE'
         },
       ];
     });
@@ -242,6 +247,7 @@ export default function SuppliersView() {
     setDiscount('0');
     setPaidStatus('PAID');
     setPaidAmount('');
+    setUpdateStock(true);
     setFactureItems([]);
     setFactureSearch('');
     setUnknownBarcodeAlert('');
@@ -263,6 +269,7 @@ export default function SuppliersView() {
     setDiscount(String(purchase.discount ?? 0));
     setPaidStatus(['PAID', 'PARTIAL', 'UNPAID'].includes(purchase.status) ? purchase.status : 'UNPAID');
     setPaidAmount(purchase.status === 'PARTIAL' ? String(purchase.paidAmount ?? '') : '');
+    setUpdateStock(purchase.updateStock !== false);
     setFactureItems(
       (purchase.items || []).map((item, idx) => {
         const liveCost =
@@ -273,6 +280,10 @@ export default function SuppliersView() {
           item.product && Number.isFinite(Number(item.product.sellingPrice))
             ? roundMoney(Number(item.product.sellingPrice))
             : roundMoney(Number(item.newSellingPrice) || 0);
+        const currentStock =
+          item.product && Number.isFinite(Number(item.product.stock))
+            ? Math.max(0, roundMoney(Number(item.product.stock) - Number(item.stockAdded || 0)))
+            : 0;
         return {
           rowKey: `edit_${item.id || idx}_${Date.now()}`,
           productId: item.productId || null,
@@ -281,6 +292,7 @@ export default function SuppliersView() {
           mode: item.mode === 'PACK' ? 'PACK' : 'UNIT',
           quantity: Number(item.quantity) || 1,
           unitsPerPack: Math.max(1, Number(item.unitsPerPack) || (item.mode === 'PACK' ? 6 : 1)),
+          currentStock,
           previousCostPrice: liveCost,
           originalSellingPrice: liveSell,
           invoiceLinePrice: roundMoney(Number(item.invoiceLinePrice) || 0),
@@ -288,8 +300,9 @@ export default function SuppliersView() {
             item.newSellingPrice !== null && item.newSellingPrice !== undefined
               ? roundMoney(Number(item.newSellingPrice))
               : liveSell,
-          applyPriceUpdate: false,
+          applyPriceUpdate: Boolean(item.pricesApplied),
           userToggledApply: false,
+          priceStrategy: item.stockAction === 'IMMEDIATE_REPRICE' ? 'IMMEDIATE' : 'FIFO',
         };
       })
     );
@@ -315,9 +328,9 @@ export default function SuppliersView() {
             `Delete this payment of ${Number(purchase.paidAmount).toLocaleString()} DZD? Supplier balance will update.`
           )
         : tr(
-            `هل أنت متأكد من حذف الفاتورة ${purchase.invoiceNumber || '#' + purchase.id} بقيمة ${Number(purchase.totalAmount).toLocaleString()} دج؟ (كميات المخزون لن تتأثر)`,
-            `Voulez-vous vraiment supprimer la facture ${purchase.invoiceNumber || '#' + purchase.id} (${Number(purchase.totalAmount).toLocaleString()} DA) ? Le stock ne sera pas modifié.`,
-            `Are you sure you want to delete facture ${purchase.invoiceNumber || '#' + purchase.id} (${Number(purchase.totalAmount).toLocaleString()} DZD)? Stock will not change.`
+            `هل أنت متأكد من حذف الفاتورة ${purchase.invoiceNumber || '#' + purchase.id} بقيمة ${Number(purchase.totalAmount).toLocaleString()} دج؟ سيتم التراجع تلقائياً عن الكميات/الدفعات المضافة منها.`,
+            `Voulez-vous vraiment supprimer la facture ${purchase.invoiceNumber || '#' + purchase.id} (${Number(purchase.totalAmount).toLocaleString()} DA) ? Le stock / les lots FIFO ajoutés par cette facture seront annulés.`,
+            `Delete facture ${purchase.invoiceNumber || '#' + purchase.id} (${Number(purchase.totalAmount).toLocaleString()} DZD)? Stock & queued FIFO batches from this facture will be reversed.`
           ),
       type: 'DANGER',
       onConfirm: async () => {
@@ -415,8 +428,19 @@ export default function SuppliersView() {
         Math.abs(invoiceUnitCost - row.previousCostPrice) > 0.001 ||
         Math.abs(sellPrice - row.originalSellingPrice) > 0.001;
 
+      const curStock = Number(row.currentStock) || 0;
+      const stockCase = !updateStock
+        ? 'PRICE_ONLY'
+        : curStock <= 0
+        ? 'CASE1'
+        : !priceActuallyChanged || !row.applyPriceUpdate
+        ? 'CASE2'
+        : 'CASE3';
+
       return {
         ...row,
+        curStock,
+        stockCase,
         packSize,
         totalUnits,
         invoiceUnitCost,
@@ -436,6 +460,7 @@ export default function SuppliersView() {
     const priceDropCount = computedRows.filter((r) => r.unitDelta < -0.001).length;
     const lossMarginCount = computedRows.filter((r) => r.isLoss).length;
     const pricesToUpdateCount = computedRows.filter((r) => r.applyPriceUpdate && r.priceActuallyChanged).length;
+    const fifoBatchCount = computedRows.filter((r) => r.stockCase === 'CASE3' && r.priceStrategy !== 'IMMEDIATE').length;
 
     const discountNum = Math.max(0, roundMoney(Number(discount) || 0));
     const parsedPaper = paperTotal !== '' && Number.isFinite(parseFloat(paperTotal))
@@ -460,8 +485,9 @@ export default function SuppliersView() {
       priceDropCount,
       lossMarginCount,
       pricesToUpdateCount,
+      fifoBatchCount,
     };
-  }, [factureItems, paperTotal, discount]);
+  }, [factureItems, paperTotal, discount, updateStock]);
 
   const handleQuickCreateProduct = async (e) => {
     e.preventDefault();
@@ -560,6 +586,7 @@ export default function SuppliersView() {
         discount: auditSummary.discountNum,
         status: paidStatus,
         paidAmount: paidStatus === 'PARTIAL' ? parseFloat(paidAmount) : undefined,
+        updateStock,
         userId: user?.id || null,
         items: auditSummary.computedRows.map((r) => ({
           productId: r.productId,
@@ -572,6 +599,7 @@ export default function SuppliersView() {
           invoiceLinePrice: Number(r.invoiceLinePrice) || 0,
           newSellingPrice: Number(r.newSellingPrice) || 0,
           applyPriceUpdate: Boolean(r.applyPriceUpdate),
+          priceStrategy: r.priceStrategy === 'IMMEDIATE' ? 'IMMEDIATE' : 'FIFO',
         })),
       };
 
@@ -583,19 +611,22 @@ export default function SuppliersView() {
       setFactureMode(false);
       window.dispatchEvent(new CustomEvent('sales-updated'));
 
+      const directCnt = res?.directStockCount || 0;
+      const fifoCnt = res?.queuedBatchCount || 0;
+      const priceCnt = res?.updatedPriceCount || 0;
       setDialogConfig({
         isOpen: true,
         title: t('success'),
         message: isEditing
           ? tr(
-              `تم تحديث الفاتورة بنجاح! تم تعديل أسعار ${res?.updatedPriceCount || 0} منتج (كميات المخزون لم تتغير).`,
-              `Facture modifiée avec succès ! ${res?.updatedPriceCount || 0} prix produit(s) mis à jour (quantités en stock inchangées).`,
-              `Facture updated! Updated prices on ${res?.updatedPriceCount || 0} product(s) (stock quantities untouched).`
+              `تم تحديث الفاتورة بنجاح! (مخزون مباشر: ${directCnt} · دفعات FIFO معلقة: ${fifoCnt} · أسعار محدثة: ${priceCnt})`,
+              `Facture modifiée ! (Stock direct : ${directCnt} · Lots FIFO en attente : ${fifoCnt} · Prix MAJ : ${priceCnt})`,
+              `Facture updated! (Direct stock: ${directCnt} · FIFO batches queued: ${fifoCnt} · Prices updated: ${priceCnt})`
             )
           : tr(
-              `تم تسجيل الفاتورة بنجاح! تم تحديث أسعار ${res?.updatedPriceCount || 0} منتج (كميات المخزون لم تتغير).`,
-              `Facture enregistrée avec succès ! ${res?.updatedPriceCount || 0} prix produit(s) mis à jour (quantités en stock inchangées).`,
-              `Facture saved! Updated prices on ${res?.updatedPriceCount || 0} product(s) (stock quantities untouched).`
+              `تم تسجيل الفاتورة بنجاح! (مخزون مباشر: ${directCnt} · دفعات FIFO معلقة: ${fifoCnt} · أسعار محدثة: ${priceCnt})`,
+              `Facture enregistrée ! (Stock direct : ${directCnt} · Lots FIFO en attente : ${fifoCnt} · Prix MAJ : ${priceCnt})`,
+              `Facture saved! (Direct stock: ${directCnt} · FIFO batches queued: ${fifoCnt} · Prices updated: ${priceCnt})`
             ),
         type: 'SUCCESS',
         onConfirm: null,
@@ -812,14 +843,22 @@ export default function SuppliersView() {
             </div>
           </div>
 
-          <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-black flex items-center gap-2">
-            <Lock className="w-3.5 h-3.5 shrink-0" />
-            {tr(
-              'الأسعار فقط — كميات المخزون لن تتغير',
-              'Prix uniquement — Quantités en stock NON modifiées',
-              'Prices only — Stock quantities NOT modified'
-            )}
-          </div>
+          <label className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-800 border-2 border-brand-500/50 text-slate-800 dark:text-white text-xs font-black flex items-center gap-2.5 cursor-pointer shadow-xs select-none">
+            <input
+              type="checkbox"
+              checked={updateStock}
+              onChange={(e) => setUpdateStock(e.target.checked)}
+              className="w-4 h-4 accent-brand-500 cursor-pointer"
+            />
+            <Layers className="w-4 h-4 text-brand-500 shrink-0" />
+            <span>
+              {tr(
+                'تحديث المخزون تلقائياً (مع نظام الدفعات FIFO عند تغير السعر)',
+                'Mettre à jour le stock automatiquement (File FIFO si prix modifié)',
+                'Auto-update stock on save (FIFO batch queue when price changes)'
+              )}
+            </span>
+          </label>
         </div>
 
         {/* Facture Metadata Card */}
@@ -942,7 +981,7 @@ export default function SuppliersView() {
               ref={factureScanRef}
               type="text"
               value={factureSearch}
-              onChange={(e) => setFactureSearch(e.target.value)}
+              onChange={(e) => setFactureSearch(normalizeLiveBarcodeInput(e.target.value))}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
@@ -1052,7 +1091,7 @@ export default function SuppliersView() {
                   <th className="p-3 text-center">{tr('الفرق', 'Écart', 'Variance')}</th>
                   <th className="p-3 text-center">{tr('سعر البيع / الهامش', 'P. Vente / Marge', 'Sell / Margin')}</th>
                   <th className="p-3 text-end">{tr('المجموع', 'Total Ligne', 'Line Total')}</th>
-                  <th className="p-3 text-center">{tr('تحديث السعر', 'MAJ Prix', 'Apply')}</th>
+                  <th className="p-3 text-center">{tr('حالة المخزون / FIFO', 'Action Stock / FIFO', 'Stock / FIFO')}</th>
                   <th className="p-2 text-center" />
                 </tr>
               </thead>
@@ -1070,7 +1109,12 @@ export default function SuppliersView() {
                   >
                     <td className="p-3 max-w-[200px]">
                       <p className="font-bold text-slate-800 dark:text-white truncate text-xs">{row.productName}</p>
-                      <p className="text-[10px] font-mono text-slate-400">{row.barcode || '---'}</p>
+                      <p className="text-[10px] font-mono text-slate-400">
+                        {row.barcode || '---'} · {tr('مخزون:', 'Stock:', 'Stock:')}{' '}
+                        <strong className={row.curStock > 0 ? 'text-slate-600 dark:text-slate-300' : 'text-amber-600'}>
+                          {row.curStock}
+                        </strong>
+                      </p>
                     </td>
 
                     {/* Unit vs Pack / Carton Mode */}
@@ -1239,21 +1283,64 @@ export default function SuppliersView() {
                       {row.lineTotal.toLocaleString()} <span className="text-[10px] text-slate-400">{currency}</span>
                     </td>
 
-                    {/* Apply Price Update Checkbox */}
+                    {/* Live 3-Case Stock / FIFO Batch Action Column */}
                     <td className="p-2.5 text-center">
-                      <input
-                        type="checkbox"
-                        checked={row.applyPriceUpdate}
-                        disabled={!row.priceActuallyChanged}
-                        onChange={(e) =>
-                          updateFactureRow(row.rowKey, {
-                            applyPriceUpdate: e.target.checked,
-                            userToggledApply: true,
-                          })
-                        }
-                        title={tr('تحديث سعر الشراء والبيع لهذا المنتج', 'Mettre à jour les prix de cet article', 'Apply price update')}
-                        className="w-4 h-4 accent-brand-500 cursor-pointer disabled:opacity-30"
-                      />
+                      {row.stockCase === 'PRICE_ONLY' ? (
+                        <label className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-500 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={row.applyPriceUpdate}
+                            disabled={!row.priceActuallyChanged}
+                            onChange={(e) =>
+                              updateFactureRow(row.rowKey, {
+                                applyPriceUpdate: e.target.checked,
+                                userToggledApply: true,
+                              })
+                            }
+                            className="w-3.5 h-3.5 accent-brand-500 disabled:opacity-30"
+                          />
+                          <span>{tr('سعر فقط', 'Prix seul', 'Price only')}</span>
+                        </label>
+                      ) : row.stockCase === 'CASE1' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
+                          +{row.totalUnits} {tr('مباشر + سعر', 'Direct + Prix', 'Direct + Price')}
+                        </span>
+                      ) : row.stockCase === 'CASE2' ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-brand-100 dark:bg-brand-500/20 text-brand-700 dark:text-brand-300 text-[10px] font-black font-mono">
+                          {row.curStock} → {roundMoney(row.curStock + row.totalUnits)}
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateFactureRow(row.rowKey, {
+                              priceStrategy: row.priceStrategy === 'IMMEDIATE' ? 'FIFO' : 'IMMEDIATE',
+                            })
+                          }
+                          title={tr(
+                            'اضغط للتبديل بين طابور FIFO (بعد نفاد القديم) أو التحديث الفوري للسعر',
+                            'Cliquer pour basculer entre File FIFO (après épuisement) et Prix immédiat',
+                            'Click to switch between FIFO Queue (after old stock ends) and Immediate Reprice'
+                          )}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-black border transition-colors ${
+                            row.priceStrategy === 'IMMEDIATE'
+                              ? 'bg-amber-100 dark:bg-amber-500/20 border-amber-400 text-amber-800 dark:text-amber-300'
+                              : 'bg-blue-100 dark:bg-blue-500/20 border-blue-400 text-blue-700 dark:text-blue-300'
+                          }`}
+                        >
+                          {row.priceStrategy === 'IMMEDIATE' ? (
+                            <>
+                              <Zap className="w-3 h-3" />
+                              {tr('تحديث فوري', 'Immédiat', 'Immediate')}
+                            </>
+                          ) : (
+                            <>
+                              <Layers className="w-3 h-3" />
+                              {tr(`FIFO (+${row.totalUnits})`, `File FIFO (+${row.totalUnits})`, `FIFO (+${row.totalUnits})`)}
+                            </>
+                          )}
+                        </button>
+                      )}
                     </td>
 
                     <td className="p-2 text-center">
@@ -1396,20 +1483,14 @@ export default function SuppliersView() {
                 >
                   <CheckCircle2 className="w-5 h-5" />
                   {editingFactureId
-                    ? auditSummary.pricesToUpdateCount > 0
-                      ? tr(
-                          `حفظ التعديلات وتحديث (${auditSummary.pricesToUpdateCount}) سعر`,
-                          `Enregistrer modifications & Maj ${auditSummary.pricesToUpdateCount} Prix`,
-                          `Save Changes & Update ${auditSummary.pricesToUpdateCount} Price(s)`
-                        )
-                      : tr('حفظ تعديلات الفاتورة', 'Enregistrer les modifications', 'Save Facture Changes')
-                    : auditSummary.pricesToUpdateCount > 0
+                    ? tr('حفظ تعديلات الفاتورة', 'Enregistrer les modifications', 'Save Facture Changes')
+                    : auditSummary.fifoBatchCount > 0
                     ? tr(
-                        `حفظ الفاتورة وتحديث أسعار (${auditSummary.pricesToUpdateCount})`,
-                        `Enregistrer BL & Maj ${auditSummary.pricesToUpdateCount} Prix`,
-                        `Save Facture & Update ${auditSummary.pricesToUpdateCount} Price(s)`
+                        `حفظ الفاتورة (+${auditSummary.fifoBatchCount} دفعة FIFO)`,
+                        `Enregistrer Facture (+${auditSummary.fifoBatchCount} lot FIFO)`,
+                        `Save Facture (+${auditSummary.fifoBatchCount} FIFO batch)`
                       )
-                    : tr('حفظ الفاتورة في السجل', 'Enregistrer la Facture', 'Save Facture')}
+                    : tr('حفظ الفاتورة وتحديث المخزون', 'Enregistrer la Facture', 'Save Facture')}
                 </button>
               </div>
             </div>
@@ -1875,9 +1956,19 @@ export default function SuppliersView() {
                         <p className="font-bold text-slate-800 dark:text-white">{item.productName}</p>
                         <p className="text-[10px] font-mono text-slate-400">
                           {item.barcode || '---'}
-                          {item.pricesApplied && (
+                          {item.stockAction === 'FIFO_BATCH' && (
+                            <span className="ms-2 px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-600 dark:text-blue-400 font-sans font-bold">
+                              🕒 {tr(`دفعة FIFO (+${item.totalUnits})`, `Lot FIFO (+${item.totalUnits})`, `FIFO Batch (+${item.totalUnits})`)}
+                            </span>
+                          )}
+                          {(item.stockAction === 'DIRECT_ADD' || item.stockAction === 'DIRECT_RESTOCK' || item.stockAction === 'IMMEDIATE_REPRICE') && (
+                            <span className="ms-2 px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 font-sans font-bold">
+                              ✓ +{item.stockAdded || item.totalUnits} {tr('مخزون', 'Stock', 'Stock')}
+                            </span>
+                          )}
+                          {item.stockAction === 'PRICE_ONLY' && item.pricesApplied && (
                             <span className="ms-2 px-1.5 py-0.5 rounded bg-brand-500/15 text-brand-600 dark:text-brand-400 font-sans font-bold">
-                              ✓ {tr('تم تحديث السعر', 'Prix MAJ', 'Price Updated')}
+                              ✓ {tr('سعر فقط', 'Prix MAJ', 'Price Only')}
                             </span>
                           )}
                         </p>

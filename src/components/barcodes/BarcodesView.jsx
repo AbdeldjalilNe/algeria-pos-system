@@ -3,7 +3,7 @@ import { Barcode, Search, Printer, ChevronLeft, ChevronRight } from 'lucide-reac
 import { useAppContext } from '../../context/AppProvider';
 import ReactBarcode from 'react-barcode';
 import ProductThumb from '../ui/ProductThumb';
-import { normalizeScannedBarcode } from '../../utils/barcode';
+import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 
 const PAGE_SIZE = 40;
@@ -197,7 +197,7 @@ export default function BarcodesView() {
                 type="text"
                 placeholder={t('search_product_barcode')}
                 value={searchTerm}
-                onChange={(e) => setSearchTerm(e.target.value)}
+                onChange={(e) => setSearchTerm(normalizeLiveBarcodeInput(e.target.value))}
                 onKeyDown={handleSearchKeyDown}
                 className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-12 pe-12 py-3 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
               />
