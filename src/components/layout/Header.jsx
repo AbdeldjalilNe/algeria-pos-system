@@ -1,4 +1,4 @@
-import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle, Keyboard, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import { useAppContext } from '../../context/AppProvider';
 
@@ -8,7 +8,7 @@ const LANG_OPTIONS = [
   { code: 'en', label: 'EN' },
 ];
 
-export default function Header() {
+export default function Header({ onOpenShortcuts }) {
   const { lang, setLang, theme, toggleTheme, storeSettings, t, tr, sidebarCollapsed, toggleSidebar } = useAppContext();
   const [alertState, setAlertState] = useState({ totalCount: 0, outOfStock: [], lowStock: [] });
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -75,6 +75,16 @@ export default function Header() {
       </div>
 
       <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={() => (onOpenShortcuts ? onOpenShortcuts() : window.dispatchEvent(new CustomEvent('open-shortcuts-help')))}
+          title={tr('اختصارات لوحة المفاتيح (F10)', 'Raccourcis clavier (F10)', 'Keyboard shortcuts (F10)')}
+          className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-brand-500 text-slate-600 dark:text-slate-300 hover:text-brand-600 dark:hover:text-brand-400 transition-colors text-xs font-bold"
+        >
+          <Keyboard className="w-4 h-4" />
+          <kbd className="text-[10px] font-mono font-black opacity-75">F10</kbd>
+        </button>
+
         <div className="relative" ref={dropdownRef}>
           <button
             onClick={() => setIsDropdownOpen(!isDropdownOpen)}

@@ -1,10 +1,24 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { PackageOpen, AlertTriangle, Plus, Search, Edit, Trash2, ChevronLeft, ChevronRight } from 'lucide-react';
+import {
+  PackageOpen,
+  AlertTriangle,
+  Plus,
+  Search,
+  Edit,
+  Trash2,
+  ChevronLeft,
+  ChevronRight,
+  Pin,
+  Check,
+  X,
+} from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import AddProductModal from './AddProductModal';
 import ConfirmDialog from '../ui/ConfirmDialog';
+import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
 import { normalizeScannedBarcode } from '../../utils/barcode';
+import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 
 const PAGE_SIZE = 50;
 
@@ -12,29 +26,65 @@ export default function InventoryView() {
   const { t, tr, currency, user } = useAppContext();
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
-  const [filter, setFilter] = useState('all'); // 'all' | 'priced' | 'in_stock' | 'low_stock'
+  const [filter, setFilter] = useState('all'); // 'all' | 'pinned' | 'priced' | 'in_stock' | 'low_stock'
   const [page, setPage] = useState(1);
 
   const [products, setProducts] = useState([]);
   const [total, setTotal] = useState(0);
   const [totalCatalog, setTotalCatalog] = useState(0);
   const [pricedCount, setPricedCount] = useState(0);
+  const [pinnedCount, setPinnedCount] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
+
+  // Feature 4: Inline quick-edit state for scanned / selected product row (Admin only)
+  const [activeRowId, setActiveRowId] = useState(null);
+  const [inlineDraft, setInlineDraft] = useState({ costPrice: '', sellingPrice: '', stock: '' });
+  const [inlineSaving, setInlineSaving] = useState(false);
+  const [savedFlashId, setSavedFlashId] = useState(null);
+  const [statusToast, setStatusToast] = useState('');
+  const [previewProduct, setPreviewProduct] = useState(null);
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
   const [confirmConfig, setConfirmConfig] = useState({ isOpen: false, productId: null });
   const [dialogConfig, setDialogConfig] = useState({ isOpen: false, title: '', message: '', type: 'INFO', onConfirm: null });
+
   const searchInputRef = useRef(null);
+  const inlineCostRef = useRef(null);
+  const inlineSellRef = useRef(null);
+  const inlineStockRef = useRef(null);
+  const inlineFieldPreRef = useRef({ field: null, value: '' });
+  const toastTimerRef = useRef(null);
 
   const isAdmin = user?.role === 'ADMIN';
+
+  const showToast = useCallback((msg) => {
+    setStatusToast(msg);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setStatusToast(''), 2500);
+  }, []);
+
+  const focusScanBar = useCallback((select = true) => {
+    setTimeout(() => {
+      const el = searchInputRef.current;
+      if (el) {
+        el.focus();
+        if (select) el.select();
+      }
+    }, 30);
+  }, []);
+
+  // Auto-focus search/scan bar immediately when entering Inventory
+  useEffect(() => {
+    focusScanBar(false);
+  }, [focusScanBar]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(normalizeScannedBarcode(searchTerm, { minLengthForSearch: 4 }));
       setPage(1);
-    }, 150);
+    }, 140);
     return () => clearTimeout(timer);
   }, [searchTerm]);
 
@@ -52,6 +102,7 @@ export default function InventoryView() {
       setTotal(res.total || 0);
       setTotalCatalog(res.totalCatalog || 0);
       setPricedCount(res.pricedCount || 0);
+      setPinnedCount(res.pinnedCount || 0);
       setTotalPages(res.totalPages || 1);
     } catch (err) {
       console.error('Failed to load products:', err);
@@ -64,17 +115,162 @@ export default function InventoryView() {
     loadProducts();
   }, [loadProducts]);
 
+  // Activate inline quick-edit on a product row (Buying Price, Selling Price, Quantity)
+  const activateInlineEdit = useCallback(
+    (product, focusField = 'costPrice') => {
+      if (!isAdmin || !product) return;
+      setActiveRowId(product.id);
+      setInlineDraft({
+        costPrice: String(product.costPrice ?? 0),
+        sellingPrice: String(product.sellingPrice ?? 0),
+        stock: String(product.stock ?? 0),
+      });
+      setTimeout(() => {
+        const refMap = {
+          costPrice: inlineCostRef.current,
+          sellingPrice: inlineSellRef.current,
+          stock: inlineStockRef.current,
+        };
+        const target = refMap[focusField] || inlineCostRef.current;
+        if (target) {
+          target.focus();
+          target.select();
+        }
+      }, 40);
+    },
+    [isAdmin]
+  );
+
+  const cancelInlineEdit = useCallback(
+    (refocusScan = true) => {
+      setActiveRowId(null);
+      setInlineDraft({ costPrice: '', sellingPrice: '', stock: '' });
+      if (refocusScan) focusScanBar(true);
+    },
+    [focusScanBar]
+  );
+
+  const saveInlineEdit = useCallback(
+    async (overrideDraft = null, { refocusScan = true } = {}) => {
+      if (!isAdmin || !activeRowId || inlineSaving || !window.electronAPI?.updateProduct) return false;
+      const draft = overrideDraft || inlineDraft;
+      const costPrice = parseFloat(draft.costPrice);
+      const sellingPrice = parseFloat(draft.sellingPrice);
+      const stock = parseFloat(draft.stock);
+
+      if (!Number.isFinite(costPrice) || costPrice < 0 || !Number.isFinite(sellingPrice) || sellingPrice < 0 || !Number.isFinite(stock)) {
+        showToast(tr('يرجى إدخال أرقام صحيحة', 'Veuillez saisir des valeurs numériques valides', 'Please enter valid numbers'));
+        return false;
+      }
+
+      setInlineSaving(true);
+      try {
+        const updated = await window.electronAPI.updateProduct({
+          id: activeRowId,
+          costPrice,
+          sellingPrice,
+          stock,
+        });
+        setProducts((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+        setSavedFlashId(updated.id);
+        setTimeout(() => setSavedFlashId((cur) => (cur === updated.id ? null : cur)), 1600);
+        setActiveRowId(null);
+        showToast(
+          tr(
+            `تم حفظ "${updated.name}" بنجاح ✓`,
+            `« ${updated.name} » mis à jour ✓`,
+            `Saved "${updated.name}" ✓`
+          )
+        );
+        window.dispatchEvent(new CustomEvent('sales-updated'));
+        if (refocusScan) focusScanBar(true);
+        return true;
+      } catch (err) {
+        showToast(err.message || t('error'));
+        return false;
+      } finally {
+        setInlineSaving(false);
+      }
+    },
+    [isAdmin, activeRowId, inlineSaving, inlineDraft, showToast, tr, t, focusScanBar]
+  );
+
+  // Surface a scanned barcode immediately at the top & activate inline edit (Admin)
+  const handleBarcodeLookup = useCallback(
+    async (rawCode) => {
+      const code = normalizeScannedBarcode(rawCode, { minLengthForSearch: 1 });
+      if (!code || !window.electronAPI?.getProductByBarcode) return;
+      setFilter('all');
+      setSearchTerm(code);
+      setDebouncedSearch(code);
+      setPage(1);
+
+      const exact = await window.electronAPI.getProductByBarcode(code);
+      if (exact) {
+        setProducts((prev) => {
+          const rest = prev.filter((p) => p.id !== exact.id);
+          return [exact, ...rest];
+        });
+        if (isAdmin) {
+          activateInlineEdit(exact, 'costPrice');
+        }
+      } else {
+        setActiveRowId(null);
+        showToast(
+          tr(
+            `الباركود "${code}" غير موجود في المخزون`,
+            `Code-barres "${code}" introuvable dans le stock`,
+            `Barcode "${code}" not found in inventory`
+          )
+        );
+        focusScanBar(true);
+      }
+    },
+    [isAdmin, activateInlineEdit, showToast, tr, focusScanBar]
+  );
+
+  // Global capture-phase HID barcode scanner + Layer-3 burst rescue inside inline numeric inputs
+  const anyModalOpen = Boolean(isModalOpen || confirmConfig.isOpen || dialogConfig.isOpen || previewProduct);
+  useBarcodeScanner({
+    enabled: !anyModalOpen,
+    onScan: (code) => {
+      handleBarcodeLookup(code);
+    },
+    onBurstRescue: (code) => {
+      // Revert burst garbage in the active inline field, then jump cleanly to the newly scanned item
+      const savedField = inlineFieldPreRef.current;
+      if (savedField.field) {
+        setInlineDraft((prev) => ({ ...prev, [savedField.field]: savedField.value }));
+      }
+      setActiveRowId(null);
+      handleBarcodeLookup(code);
+    },
+  });
+
   useEffect(() => {
     const handleKeyDown = (e) => {
+      if (anyModalOpen) return;
       if (e.key === 'F4') {
         e.preventDefault();
+        setActiveRowId(null);
         setSearchTerm('');
-        searchInputRef.current?.focus();
+        focusScanBar(false);
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (activeRowId) {
+          e.preventDefault();
+          cancelInlineEdit(true);
+        } else if (searchTerm) {
+          e.preventDefault();
+          setSearchTerm('');
+          focusScanBar(false);
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [anyModalOpen, activeRowId, cancelInlineEdit, searchTerm, focusScanBar]);
 
   const handleDelete = (id) => {
     if (!isAdmin) return;
@@ -83,21 +279,53 @@ export default function InventoryView() {
 
   const handleEdit = (product) => {
     if (!isAdmin) return;
+    setActiveRowId(null);
     setEditingProduct(product);
     setIsModalOpen(true);
   };
 
+  const handleTogglePin = async (e, product) => {
+    e.stopPropagation();
+    if (!isAdmin || !window.electronAPI?.togglePinProduct) return;
+    try {
+      const updated = await window.electronAPI.togglePinProduct({
+        id: product.id,
+        isPinned: !product.isPinned,
+      });
+      setProducts((prev) => {
+        if (filter === 'pinned' && !updated.isPinned) {
+          return prev.filter((p) => p.id !== updated.id);
+        }
+        return prev.map((p) => (p.id === updated.id ? { ...p, isPinned: updated.isPinned } : p));
+      });
+      setPinnedCount((c) => Math.max(0, c + (updated.isPinned ? 1 : -1)));
+      showToast(
+        updated.isPinned
+          ? tr(`تم تثبيت "${updated.name}" في شاشة الكاسة 📌`, `« ${updated.name} » épinglé en Caisse 📌`, `Pinned "${updated.name}" to POS 📌`)
+          : tr(`تم إلغاء تثبيت "${updated.name}"`, `« ${updated.name} » désépinglé`, `Unpinned "${updated.name}"`)
+      );
+    } catch (err) {
+      showToast(err.message || t('error'));
+    }
+  };
+
   const handleBarcodeEnter = async (e) => {
     if (e.key !== 'Enter') return;
-    const code = normalizeScannedBarcode(searchTerm);
-    if (!code || !window.electronAPI?.getProductByBarcode) return;
-    if (code !== searchTerm.trim()) {
-      setSearchTerm(code);
-    }
-    const exact = await window.electronAPI.getProductByBarcode(code);
-    if (exact && isAdmin) {
-      setEditingProduct(exact);
-      setIsModalOpen(true);
+    const raw = searchTerm.trim();
+    if (!raw) return;
+    e.preventDefault();
+    await handleBarcodeLookup(raw);
+  };
+
+  const handleInlineKeyDown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.stopPropagation();
+      saveInlineEdit();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelInlineEdit(true);
     }
   };
 
@@ -166,6 +394,7 @@ export default function InventoryView() {
         return;
       }
 
+      if (activeRowId === targetId) setActiveRowId(null);
       loadProducts();
       window.dispatchEvent(new CustomEvent('sales-updated'));
     } catch (err) {
@@ -181,6 +410,7 @@ export default function InventoryView() {
 
   const filterTabs = [
     { id: 'all', label: tr('الكل', 'Tous', 'All'), count: totalCatalog },
+    { id: 'pinned', label: tr('📌 المثبتة', '📌 Favoris', '📌 Pinned'), count: pinnedCount },
     { id: 'priced', label: tr('بها سعر', 'Avec prix', 'Priced'), count: pricedCount },
     { id: 'in_stock', label: tr('متوفرة', 'En stock', 'In Stock') },
     { id: 'low_stock', label: tr('مخزون منخفض', 'Stock bas', 'Low Stock') },
@@ -188,7 +418,7 @@ export default function InventoryView() {
 
   return (
     <div className="flex flex-col h-full bg-slate-50 dark:bg-slate-900 p-6 relative overflow-hidden">
-      <div className="flex justify-between items-center mb-5 shrink-0">
+      <div className="flex justify-between items-center mb-4 shrink-0">
         <div>
           <h1 className="text-2xl font-bold text-slate-800 dark:text-white flex items-center gap-2">
             <PackageOpen className="w-6 h-6 text-brand-500" />
@@ -198,15 +428,22 @@ export default function InventoryView() {
             </span>
           </h1>
           <p className="text-slate-500 dark:text-slate-400 text-sm">
-            {tr(
-              'إدارة المنتجات، تعديل الأسعار والكميات — امسح الباركود للتعديل السريع',
-              'Gestion des articles et prix — scannez un code-barres + Entrée pour modifier son prix',
-              'Product & price management — scan a barcode + Enter for quick price edit'
-            )}
+            {isAdmin
+              ? tr(
+                  'امسح الباركود أو اضغط على أي سطر لتعديل سعر الشراء والبيع والكمية مباشرة (Tab للتنقل · Enter للحفظ)',
+                  'Scannez un code-barres ou cliquez sur une ligne pour modifier Achat / Vente / Stock en direct (Tab · Entrée)',
+                  'Scan a barcode or click a row to inline-edit Buying, Selling & Stock (Tab to move · Enter to save)'
+                )
+              : tr(
+                  'عرض المنتجات والأسعار والمخزون — امسح الباركود للبحث الفوري',
+                  'Consultation du stock et des prix — scannez un code-barres pour rechercher',
+                  'Browse stock & prices — scan a barcode for instant lookup'
+                )}
           </p>
         </div>
         {isAdmin && (
           <button
+            type="button"
             onClick={() => {
               setEditingProduct(null);
               setIsModalOpen(true);
@@ -219,6 +456,12 @@ export default function InventoryView() {
         )}
       </div>
 
+      {statusToast && (
+        <div className="mb-3 px-4 py-2.5 rounded-xl bg-brand-50 dark:bg-brand-500/15 border border-brand-200 dark:border-brand-500/30 text-brand-700 dark:text-brand-300 text-xs font-bold shrink-0">
+          {statusToast}
+        </div>
+      )}
+
       <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 flex-1 flex flex-col overflow-hidden min-h-0">
         {/* Search + Filter Bar */}
         <div className="p-4 border-b border-slate-200 dark:border-slate-700 flex flex-col md:flex-row gap-3 items-stretch md:items-center justify-between">
@@ -227,12 +470,15 @@ export default function InventoryView() {
             <input
               ref={searchInputRef}
               type="text"
-              className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg ps-10 pe-3 p-2.5 outline-none focus:border-brand-500 transition-colors"
+              className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg ps-10 pe-12 p-2.5 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
               placeholder={t('search_product')}
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               onKeyDown={handleBarcodeEnter}
             />
+            <kbd className="absolute end-2.5 top-3 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500">
+              F4
+            </kbd>
           </div>
 
           <div className="flex flex-wrap gap-1.5">
@@ -258,7 +504,7 @@ export default function InventoryView() {
         </div>
 
         {/* Table */}
-        <div className="flex-1 overflow-auto">
+        <div className="flex-1 overflow-auto custom-scrollbar">
           <table className="w-full text-start">
             <thead className="bg-slate-50 dark:bg-slate-900/50 sticky top-0 border-b border-slate-200 dark:border-slate-700 z-10">
               <tr className="text-slate-500 dark:text-slate-400 text-xs font-bold uppercase tracking-wider">
@@ -278,63 +524,206 @@ export default function InventoryView() {
                   </td>
                 </tr>
               ) : (
-                products.map((p) => (
-                  <tr key={p.id} className="hover:bg-slate-50 dark:hover:bg-slate-700/20 transition-colors">
-                    <td className="p-3.5 font-mono text-xs text-slate-600 dark:text-slate-300">{p.barcode || '---'}</td>
-                    <td className="p-3.5">
-                      <div className="flex items-center gap-3">
-                        <ProductThumb imagePath={p.imagePath} name={p.name} size="sm" />
-                        <span className="font-semibold text-slate-800 dark:text-slate-100 text-sm">{p.name}</span>
-                      </div>
-                    </td>
-                    <td className="p-3.5 text-slate-600 dark:text-slate-400 font-mono text-sm">
-                      {p.costPrice} <span className="text-[10px]">{currency}</span>
-                    </td>
-                    <td className="p-3.5 font-bold font-mono text-sm">
-                      {p.sellingPrice > 0 ? (
-                        <span className="text-brand-600 dark:text-brand-400">
-                          {p.sellingPrice} <span className="text-[10px]">{currency}</span>
-                        </span>
-                      ) : (
-                        <span className="text-amber-500 text-xs font-sans">
-                          {tr('غير محدد', 'Non défini', 'Not set')}
-                        </span>
-                      )}
-                    </td>
-                    <td className="p-3.5 text-sm">
-                      <span
-                        className={`font-bold ${
-                          p.sellingPrice > 0 && p.stock <= p.alertStock
-                            ? 'text-red-600 dark:text-red-400 flex items-center gap-1'
-                            : 'text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        {p.stock}
-                        {p.sellingPrice > 0 && p.stock <= p.alertStock && <AlertTriangle className="w-3 h-3" />}
-                      </span>
-                    </td>
-                    {isAdmin && (
+                products.map((p) => {
+                  const isInlineActive = isAdmin && activeRowId === p.id;
+                  const justSaved = savedFlashId === p.id;
+                  return (
+                    <tr
+                      key={p.id}
+                      onClick={() => {
+                        if (isAdmin && !isInlineActive) activateInlineEdit(p, 'costPrice');
+                      }}
+                      className={`transition-all ${
+                        isInlineActive
+                          ? 'bg-brand-50 dark:bg-brand-500/15 ring-2 ring-inset ring-brand-500 shadow-sm'
+                          : justSaved
+                          ? 'bg-emerald-50/70 dark:bg-emerald-500/10'
+                          : isAdmin
+                          ? 'hover:bg-brand-50/45 dark:hover:bg-brand-500/10 cursor-pointer'
+                          : 'hover:bg-slate-50 dark:hover:bg-slate-700/20'
+                      }`}
+                    >
+                      <td className="p-3.5 font-mono text-xs text-slate-600 dark:text-slate-300">{p.barcode || '---'}</td>
                       <td className="p-3.5">
-                        <div className="flex items-center justify-center gap-2">
+                        <div className="flex items-center gap-3">
                           <button
-                            onClick={() => handleEdit(p)}
-                            className="p-1.5 text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/10 rounded-lg transition-colors"
-                            title={tr('تعديل', 'Modifier', 'Edit')}
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (p.imagePath) setPreviewProduct(p);
+                            }}
+                            title={p.imagePath ? tr('معاينة الصورة', 'Agrandir la photo', 'Preview photo') : ''}
+                            className={p.imagePath ? 'cursor-zoom-in transition-transform hover:scale-105' : 'cursor-default'}
                           >
-                            <Edit className="w-4 h-4" />
+                            <ProductThumb imagePath={p.imagePath} name={p.name} size="sm" />
                           </button>
-                          <button
-                            onClick={() => handleDelete(p.id)}
-                            className="p-1.5 text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
-                            title={t('delete')}
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
+                          <div className="min-w-0">
+                            <span className="font-semibold text-slate-800 dark:text-slate-100 text-sm flex items-center gap-1.5">
+                              <span className="truncate">{p.name}</span>
+                              {p.isPinned && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-brand-500/15 text-brand-600 dark:text-brand-400 text-[10px] font-black shrink-0">
+                                  <Pin className="w-2.5 h-2.5 me-0.5" />
+                                  POS
+                                </span>
+                              )}
+                              {justSaved && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-brand-500 text-white text-[10px] font-black shrink-0">
+                                  ✓
+                                </span>
+                              )}
+                            </span>
+                          </div>
                         </div>
                       </td>
-                    )}
-                  </tr>
-                ))
+
+                      {/* Buying Price (Inline Editable on Active Row) */}
+                      <td className="p-3 font-mono text-sm" onClick={(e) => isInlineActive && e.stopPropagation()}>
+                        {isInlineActive ? (
+                          <input
+                            ref={inlineCostRef}
+                            data-scanner-guard="true"
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={inlineDraft.costPrice}
+                            onFocus={(e) => {
+                              inlineFieldPreRef.current = { field: 'costPrice', value: inlineDraft.costPrice };
+                              e.target.select();
+                            }}
+                            onChange={(e) => setInlineDraft((d) => ({ ...d, costPrice: e.target.value }))}
+                            onKeyDown={handleInlineKeyDown}
+                            className="w-24 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-brand-500 text-slate-800 dark:text-white font-black text-sm outline-none shadow-xs"
+                          />
+                        ) : (
+                          <span className="text-slate-600 dark:text-slate-400">
+                            {p.costPrice} <span className="text-[10px]">{currency}</span>
+                          </span>
+                        )}
+                      </td>
+
+                      {/* Selling Price (Inline Editable on Active Row) */}
+                      <td className="p-3 font-bold font-mono text-sm" onClick={(e) => isInlineActive && e.stopPropagation()}>
+                        {isInlineActive ? (
+                          <input
+                            ref={inlineSellRef}
+                            data-scanner-guard="true"
+                            type="number"
+                            step="any"
+                            min="0"
+                            value={inlineDraft.sellingPrice}
+                            onFocus={(e) => {
+                              inlineFieldPreRef.current = { field: 'sellingPrice', value: inlineDraft.sellingPrice };
+                              e.target.select();
+                            }}
+                            onChange={(e) => setInlineDraft((d) => ({ ...d, sellingPrice: e.target.value }))}
+                            onKeyDown={handleInlineKeyDown}
+                            className="w-24 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-brand-500 text-brand-600 dark:text-brand-400 font-black text-sm outline-none shadow-xs"
+                          />
+                        ) : p.sellingPrice > 0 ? (
+                          <span className="text-brand-600 dark:text-brand-400">
+                            {p.sellingPrice} <span className="text-[10px]">{currency}</span>
+                          </span>
+                        ) : (
+                          <span className="text-amber-500 text-xs font-sans">
+                            {tr('غير محدد', 'Non défini', 'Not set')}
+                          </span>
+                        )}
+                      </td>
+
+                      {/* Stock Quantity (Inline Editable on Active Row) */}
+                      <td className="p-3 text-sm font-mono" onClick={(e) => isInlineActive && e.stopPropagation()}>
+                        {isInlineActive ? (
+                          <input
+                            ref={inlineStockRef}
+                            data-scanner-guard="true"
+                            type="number"
+                            step="any"
+                            value={inlineDraft.stock}
+                            onFocus={(e) => {
+                              inlineFieldPreRef.current = { field: 'stock', value: inlineDraft.stock };
+                              e.target.select();
+                            }}
+                            onChange={(e) => setInlineDraft((d) => ({ ...d, stock: e.target.value }))}
+                            onKeyDown={handleInlineKeyDown}
+                            className="w-20 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-brand-500 text-slate-800 dark:text-white font-black text-sm outline-none shadow-xs"
+                          />
+                        ) : (
+                          <span
+                            className={`font-bold ${
+                              p.sellingPrice > 0 && p.stock <= p.alertStock
+                                ? 'text-red-600 dark:text-red-400 flex items-center gap-1'
+                                : 'text-slate-700 dark:text-slate-300'
+                            }`}
+                          >
+                            {p.stock}
+                            {p.sellingPrice > 0 && p.stock <= p.alertStock && <AlertTriangle className="w-3 h-3" />}
+                          </span>
+                        )}
+                      </td>
+
+                      {isAdmin && (
+                        <td className="p-3" onClick={(e) => e.stopPropagation()}>
+                          <div className="flex items-center justify-center gap-1.5">
+                            {isInlineActive ? (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={inlineSaving}
+                                  onClick={() => saveInlineEdit()}
+                                  className="px-2.5 py-1.5 rounded-lg bg-brand-500 hover:bg-brand-600 text-white font-bold text-xs flex items-center gap-1 shadow-sm"
+                                  title={tr('حفظ (Enter)', 'Enregistrer (Entrée)', 'Save (Enter)')}
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => cancelInlineEdit(true)}
+                                  className="p-1.5 text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-700 rounded-lg transition-colors"
+                                  title={tr('إلغاء (Echap)', 'Annuler (Echap)', 'Cancel (Esc)')}
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => handleTogglePin(e, p)}
+                                className={`p-1.5 rounded-lg transition-colors ${
+                                  p.isPinned
+                                    ? 'bg-brand-500 text-white shadow-xs hover:bg-brand-600'
+                                    : 'text-slate-400 hover:text-brand-500 hover:bg-brand-50 dark:hover:bg-brand-500/10'
+                                }`}
+                                title={
+                                  p.isPinned
+                                    ? tr('إلغاء التثبيت من الكاسة', 'Retirer des favoris POS', 'Unpin from POS')
+                                    : tr('تثبيت في شاشة الكاسة (وصول سريع)', 'Épingler en Caisse (accès rapide)', 'Pin to POS Quick-Access')
+                                }
+                              >
+                                <Pin className="w-4 h-4" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleEdit(p)}
+                              className="p-1.5 text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/10 rounded-lg transition-colors"
+                              title={tr('تعديل كامل (الاسم، الصورة...)', 'Modification complète', 'Full Edit')}
+                            >
+                              <Edit className="w-4 h-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDelete(p.id)}
+                              className="p-1.5 text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
+                              title={t('delete')}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })
               )}
               {!loading && products.length === 0 && (
                 <tr>
@@ -379,12 +768,39 @@ export default function InventoryView() {
         </div>
       </div>
 
+      {/* Photo Preview Lightbox Modal */}
+      <Modal
+        isOpen={!!previewProduct}
+        onClose={() => setPreviewProduct(null)}
+        title={previewProduct?.name || ''}
+        size="sm"
+      >
+        {previewProduct && (
+          <div className="flex flex-col items-center gap-4">
+            <div className="w-full max-w-xs aspect-square rounded-2xl overflow-hidden bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+              <img
+                src={`pos-img://${encodeURIComponent(previewProduct.imagePath)}`}
+                alt={previewProduct.name}
+                className="w-full h-full object-contain"
+              />
+            </div>
+            <div className="w-full flex items-center justify-between px-2 text-sm font-bold">
+              <span className="text-slate-400 font-mono text-xs">{previewProduct.barcode || '---'}</span>
+              <span className="text-brand-600 dark:text-brand-400 font-black font-mono text-lg">
+                {previewProduct.sellingPrice} {currency}
+              </span>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       <AddProductModal
         isOpen={isModalOpen}
         editingProduct={editingProduct}
         onClose={() => {
           setIsModalOpen(false);
           setEditingProduct(null);
+          focusScanBar(true);
         }}
         onAdd={loadProducts}
       />

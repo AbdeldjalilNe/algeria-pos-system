@@ -92,7 +92,7 @@ setTimeout(() => {
       console.error(`[verify-asar] FAILED: Packaged exe did not initialize userData (dbCopied=${dbCopied}, licCreated=${licCreated})`);
       process.exit(1);
     }
-    console.log(`[verify-asar] PASS: Packaged Dz POS Pro.exe booted cleanly, copied 42k dev.db & created DPAPI 50h trial anchor!`);
+    console.log(`[verify-asar] PASS: Packaged Dz POS Pro.exe booted cleanly, copied 42k dev.db & created DPAPI 24h trial anchor!`);
     process.exit(0);
   }, 500);
 }, 5000);

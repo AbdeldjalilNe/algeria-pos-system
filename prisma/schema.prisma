@@ -19,25 +19,28 @@ model Category {
 }
 
 model Product {
-  id           Int        @id @default(autoincrement())
-  barcode      String?    @unique
-  name         String
-  description  String?
-  imagePath    String?
-  costPrice    Float      @default(0)
-  sellingPrice Float      @default(0)
-  stock        Float      @default(0)
-  alertStock   Float      @default(5)
-  expiryDate   DateTime?
-  categoryId   Int?
-  createdAt    DateTime   @default(now())
-  updatedAt    DateTime   @updatedAt
-  category     Category?  @relation(fields: [categoryId], references: [id])
-  saleItems    SaleItem[]
+  id            Int            @id @default(autoincrement())
+  barcode       String?        @unique
+  name          String
+  description   String?
+  imagePath     String?
+  costPrice     Float          @default(0)
+  sellingPrice  Float          @default(0)
+  stock         Float          @default(0)
+  alertStock    Float          @default(5)
+  isPinned      Boolean        @default(false)
+  expiryDate    DateTime?
+  categoryId    Int?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  category      Category?      @relation(fields: [categoryId], references: [id])
+  saleItems     SaleItem[]
+  purchaseItems PurchaseItem[]
 
   @@index([name])
   @@index([description])
   @@index([sellingPrice])
+  @@index([isPinned])
 }
 
 model Customer {
@@ -71,15 +74,41 @@ model Supplier {
 }
 
 model Purchase {
-  id            Int      @id @default(autoincrement())
+  id            Int            @id @default(autoincrement())
   totalAmount   Float
+  paperTotal    Float?
+  discount      Float          @default(0)
   paidAmount    Float
   status        String
   invoiceNumber String?
   supplierId    Int
-  createdAt     DateTime @default(now())
-  updatedAt     DateTime @updatedAt
-  supplier      Supplier @relation(fields: [supplierId], references: [id])
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  supplier      Supplier       @relation(fields: [supplierId], references: [id])
+  items         PurchaseItem[]
+}
+
+model PurchaseItem {
+  id                Int      @id @default(autoincrement())
+  purchaseId        Int
+  productId         Int?
+  productName       String
+  barcode           String?
+  mode              String   @default("UNIT")
+  quantity          Float
+  unitsPerPack      Float    @default(1)
+  totalUnits        Float
+  previousCostPrice Float    @default(0)
+  invoiceUnitCost   Float    @default(0)
+  invoiceLinePrice  Float    @default(0)
+  lineTotal         Float    @default(0)
+  newSellingPrice   Float?
+  priceVariance     Float    @default(0)
+  pricesApplied     Boolean  @default(false)
+  purchase          Purchase @relation(fields: [purchaseId], references: [id], onDelete: Cascade)
+  product           Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+
+  @@index([purchaseId])
 }
 
 model User {
@@ -131,9 +160,10 @@ model StoreSettings {
   barcodePrinter        String   @default("")
   storeLogo             String?  
   autoBackupPath        String?
-  backupIntervalMinutes Int      @default(60)
+  backupIntervalMinutes Int       @default(60)
   lastBackupDate        DateTime?
-  updatedAt             DateTime @updatedAt
+  firstRunDate          DateTime?
+  updatedAt             DateTime  @updatedAt
 }
 
 model Expense {

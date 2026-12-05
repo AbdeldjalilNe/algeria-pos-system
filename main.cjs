@@ -186,6 +186,42 @@ async function runMigrations() {
         if (!prodCols.includes('imagePath')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN imagePath TEXT`);
         }
+        if (!prodCols.includes('isPinned')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0`);
+        }
+
+        const purchaseInfo = await prisma.$queryRawUnsafe(`PRAGMA table_info(Purchase)`);
+        const purchaseCols = purchaseInfo.map(col => col.name);
+        if (purchaseCols.length > 0 && !purchaseCols.includes('paperTotal')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Purchase ADD COLUMN paperTotal REAL`);
+        }
+        if (purchaseCols.length > 0 && !purchaseCols.includes('discount')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Purchase ADD COLUMN discount REAL NOT NULL DEFAULT 0`);
+        }
+
+        await prisma.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "PurchaseItem" (
+                "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                "purchaseId" INTEGER NOT NULL,
+                "productId" INTEGER,
+                "productName" TEXT NOT NULL,
+                "barcode" TEXT,
+                "mode" TEXT NOT NULL DEFAULT 'UNIT',
+                "quantity" REAL NOT NULL,
+                "unitsPerPack" REAL NOT NULL DEFAULT 1,
+                "totalUnits" REAL NOT NULL,
+                "previousCostPrice" REAL NOT NULL DEFAULT 0,
+                "invoiceUnitCost" REAL NOT NULL DEFAULT 0,
+                "invoiceLinePrice" REAL NOT NULL DEFAULT 0,
+                "lineTotal" REAL NOT NULL DEFAULT 0,
+                "newSellingPrice" REAL,
+                "priceVariance" REAL NOT NULL DEFAULT 0,
+                "pricesApplied" INTEGER NOT NULL DEFAULT 0,
+                CONSTRAINT "PurchaseItem_purchaseId_fkey" FOREIGN KEY ("purchaseId") REFERENCES "Purchase" ("id") ON DELETE CASCADE ON UPDATE CASCADE,
+                CONSTRAINT "PurchaseItem_productId_fkey" FOREIGN KEY ("productId") REFERENCES "Product" ("id") ON DELETE SET NULL ON UPDATE CASCADE
+            );
+        `);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS PurchaseItem_purchaseId_idx ON PurchaseItem(purchaseId)`);
 
         // Migrate SaleItem to add unitCost + productName snapshots and nullable productId (ON DELETE SET NULL)
         // so force-deleting a product never corrupts historical sales or profit calculations.
@@ -238,6 +274,7 @@ async function runMigrations() {
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_name_idx ON Product(name)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_description_idx ON Product(description)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_sellingPrice_idx ON Product(sellingPrice)`);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_isPinned_idx ON Product(isPinned)`);
     } catch (err) {
         console.error("Migration failed:", err);
     }
@@ -657,6 +694,8 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         conditions.push({ sellingPrice: { gt: 0 } });
     } else if (filter === 'in_stock') {
         conditions.push({ stock: { gt: 0 } });
+    } else if (filter === 'pinned') {
+        conditions.push({ isPinned: true });
     }
 
     if (rawSearch) {
@@ -683,22 +722,24 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         );
         const total = Number(countRows[0]?.cnt || 0);
         const items = await prisma.$queryRawUnsafe(
-            `SELECT id, barcode, name, description, imagePath, costPrice, sellingPrice, stock, alertStock, categoryId
+            `SELECT id, barcode, name, description, imagePath, costPrice, sellingPrice, stock, alertStock, isPinned, categoryId
              FROM Product
              WHERE sellingPrice > 0 AND stock <= alertStock ${searchSql}
              ORDER BY stock ASC, name ASC
              LIMIT ? OFFSET ?`,
             ...args, pageSize, (page - 1) * pageSize
         );
-        const [totalCatalog, pricedCount] = await Promise.all([
+        const [totalCatalog, pricedCount, pinnedCount] = await Promise.all([
             prisma.product.count(),
-            prisma.product.count({ where: { sellingPrice: { gt: 0 } } })
+            prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
+            prisma.product.count({ where: { isPinned: true } })
         ]);
         return {
-            items,
+            items: items.map((item) => ({ ...item, isPinned: Boolean(item.isPinned) })),
             total,
             totalCatalog,
             pricedCount,
+            pinnedCount,
             page,
             pageSize,
             totalPages: Math.max(1, Math.ceil(total / pageSize))
@@ -706,10 +747,11 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
     }
 
     const where = conditions.length > 0 ? { AND: conditions } : {};
-    const [items, total, totalCatalog, pricedCount] = await Promise.all([
+    const [items, total, totalCatalog, pricedCount, pinnedCount] = await Promise.all([
         prisma.product.findMany({
             where,
             orderBy: [
+                { isPinned: 'desc' },
                 { sellingPrice: 'desc' },
                 { stock: 'desc' },
                 { name: 'asc' }
@@ -719,7 +761,8 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         }),
         prisma.product.count({ where }),
         prisma.product.count(),
-        prisma.product.count({ where: { sellingPrice: { gt: 0 } } })
+        prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
+        prisma.product.count({ where: { isPinned: true } })
     ]);
 
     // If user typed an exact barcode, ensure it appears first
@@ -738,10 +781,31 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         total,
         totalCatalog,
         pricedCount,
+        pinnedCount,
         page,
         pageSize,
         totalPages: Math.max(1, Math.ceil(total / pageSize))
     };
+});
+
+ipcMain.handle("get-pinned-products", async () => {
+    return await prisma.product.findMany({
+        where: { isPinned: true },
+        orderBy: [{ name: 'asc' }],
+        take: 60
+    });
+});
+
+ipcMain.handle("toggle-pin-product", async (event, { id, isPinned }) => {
+    const productId = parseInt(id, 10);
+    if (!Number.isInteger(productId)) throw new Error("Invalid product ID");
+    const existing = await prisma.product.findUnique({ where: { id: productId } });
+    if (!existing) throw new Error("Product not found");
+    const nextVal = typeof isPinned === 'boolean' ? isPinned : !existing.isPinned;
+    return await prisma.product.update({
+        where: { id: productId },
+        data: { isPinned: nextVal }
+    });
 });
 
 // O(log N) exact barcode scan lookup (matches Code Barre OR secondary Référence EAN; AZERTY + Arabic-digit safe)
@@ -1831,10 +1895,365 @@ ipcMain.handle("get-extended-reports", async () => {
     return { topProducts, paymentMethods };
 });
 
-// GET SUPPLIERS — includes purchases for history display
-ipcMain.handle("get-suppliers", async () => await prisma.supplier.findMany({ include: { purchases: { orderBy: { createdAt: 'desc' } } } }));
+// GET SUPPLIERS — includes purchases & audited facture items (with live product price refs)
+ipcMain.handle("get-suppliers", async () => {
+    return await prisma.supplier.findMany({
+        include: {
+            purchases: {
+                orderBy: { createdAt: 'desc' },
+                include: {
+                    items: {
+                        orderBy: { id: 'asc' },
+                        include: {
+                            product: { select: { id: true, costPrice: true, sellingPrice: true } }
+                        }
+                    }
+                }
+            }
+        }
+    });
+});
 ipcMain.handle("create-supplier", async (event, data) => await prisma.supplier.create({ data }));
 ipcMain.handle("add-purchase", async (event, data) => await prisma.purchase.create({ data }));
+
+// SUPPLIER FACTURE VERIFICATION & PRICE AUDIT
+// HARD CONSTRAINT: Strictly updates ONLY costPrice and sellingPrice on modified products.
+// NEVER mutates Product.stock to avoid double-counting when the owner updates stock manually.
+ipcMain.handle("save-supplier-facture", async (event, payload) => {
+    const supplierId = parseInt(payload?.supplierId, 10);
+    if (!Number.isInteger(supplierId)) {
+        throw new Error("Fournisseur invalide / مورد غير صالح");
+    }
+
+    const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+    const discount = Math.max(0, roundMoney(Number(payload?.discount) || 0));
+    const parsedPaperTotal =
+        payload?.paperTotal !== null && payload?.paperTotal !== undefined && payload?.paperTotal !== ''
+            ? roundMoney(Math.max(0, Number(payload.paperTotal) || 0))
+            : null;
+    const status = ['PAID', 'PARTIAL', 'UNPAID'].includes(payload?.status) ? payload.status : 'UNPAID';
+    const invoiceNumber = payload?.invoiceNumber ? String(payload.invoiceNumber).trim() : null;
+    const userId = payload?.userId ? parseInt(payload.userId, 10) : null;
+
+    const normalizedItems = [];
+    let computedSubtotal = 0;
+
+    for (const row of rawItems) {
+        const mode = row?.mode === 'PACK' ? 'PACK' : 'UNIT';
+        const qty = Math.max(0.01, Number(row?.quantity) || 0);
+        const unitsPerPack = mode === 'PACK' ? Math.max(1, Number(row?.unitsPerPack) || 1) : 1;
+        const totalUnits = roundMoney(qty * unitsPerPack);
+        const invoiceLinePrice = Math.max(0, roundMoney(Number(row?.invoiceLinePrice) || 0));
+        const invoiceUnitCost = mode === 'PACK'
+            ? roundMoney(invoiceLinePrice / unitsPerPack)
+            : invoiceLinePrice;
+        const lineTotal = roundMoney(qty * invoiceLinePrice);
+        const previousCostPrice = Math.max(0, roundMoney(Number(row?.previousCostPrice) || 0));
+        const newSellingPrice =
+            row?.newSellingPrice !== null && row?.newSellingPrice !== undefined && row?.newSellingPrice !== ''
+                ? Math.max(0, roundMoney(Number(row.newSellingPrice) || 0))
+                : null;
+        const priceVariance = roundMoney((invoiceUnitCost - previousCostPrice) * totalUnits);
+
+        computedSubtotal = roundMoney(computedSubtotal + lineTotal);
+        normalizedItems.push({
+            productId: row?.productId ? parseInt(row.productId, 10) : null,
+            productName: String(row?.productName || 'Article').trim(),
+            barcode: row?.barcode ? String(row.barcode).trim() : null,
+            mode,
+            quantity: qty,
+            unitsPerPack,
+            totalUnits,
+            previousCostPrice,
+            invoiceUnitCost,
+            invoiceLinePrice,
+            lineTotal,
+            newSellingPrice,
+            priceVariance,
+            applyPriceUpdate: Boolean(row?.applyPriceUpdate),
+        });
+    }
+
+    const baseTotal = parsedPaperTotal !== null && parsedPaperTotal > 0 ? parsedPaperTotal : computedSubtotal;
+    const netTotal = roundMoney(Math.max(0, baseTotal - discount));
+    if (netTotal <= 0 && normalizedItems.length === 0) {
+        throw new Error("Veuillez saisir le total facture ou scanner au moins un article");
+    }
+
+    let paidAmount = 0;
+    if (status === 'PAID') {
+        paidAmount = netTotal;
+    } else if (status === 'PARTIAL') {
+        paidAmount = Math.min(netTotal, Math.max(0, roundMoney(Number(payload?.paidAmount) || 0)));
+    }
+
+    return await prisma.$transaction(async (tx) => {
+        let updatedPriceCount = 0;
+        const itemsToCreate = [];
+
+        for (const item of normalizedItems) {
+            let applied = false;
+            if (item.applyPriceUpdate && item.productId) {
+                const existingProd = await tx.product.findUnique({ where: { id: item.productId } });
+                if (existingProd) {
+                    // STRICT FIELD WHITELIST — NEVER include `stock` here!
+                    const priceOnlyData = {};
+                    if (
+                        Number.isFinite(item.invoiceUnitCost) &&
+                        item.invoiceUnitCost >= 0 &&
+                        Math.abs(item.invoiceUnitCost - Number(existingProd.costPrice || 0)) > 0.001
+                    ) {
+                        priceOnlyData.costPrice = item.invoiceUnitCost;
+                    }
+                    if (
+                        item.newSellingPrice !== null &&
+                        Number.isFinite(item.newSellingPrice) &&
+                        item.newSellingPrice >= 0 &&
+                        Math.abs(item.newSellingPrice - Number(existingProd.sellingPrice || 0)) > 0.001
+                    ) {
+                        priceOnlyData.sellingPrice = item.newSellingPrice;
+                    }
+                    if (Object.keys(priceOnlyData).length > 0) {
+                        await tx.product.update({
+                            where: { id: existingProd.id },
+                            data: priceOnlyData,
+                        });
+                        updatedPriceCount++;
+                        applied = true;
+                    }
+                }
+            }
+
+            itemsToCreate.push({
+                productId: item.productId,
+                productName: item.productName,
+                barcode: item.barcode,
+                mode: item.mode,
+                quantity: item.quantity,
+                unitsPerPack: item.unitsPerPack,
+                totalUnits: item.totalUnits,
+                previousCostPrice: item.previousCostPrice,
+                invoiceUnitCost: item.invoiceUnitCost,
+                invoiceLinePrice: item.invoiceLinePrice,
+                lineTotal: item.lineTotal,
+                newSellingPrice: item.newSellingPrice,
+                priceVariance: item.priceVariance,
+                pricesApplied: applied,
+            });
+        }
+
+        const purchase = await tx.purchase.create({
+            data: {
+                supplierId,
+                totalAmount: netTotal,
+                paperTotal: parsedPaperTotal,
+                discount,
+                paidAmount,
+                status,
+                invoiceNumber,
+                items: itemsToCreate.length > 0 ? { create: itemsToCreate } : undefined,
+            },
+            include: { items: true },
+        });
+
+        await tx.auditLog.create({
+            data: {
+                action: 'SUPPLIER_FACTURE_AUDIT',
+                details: `BL ${invoiceNumber || '#' + purchase.id} | Total: ${netTotal} DA | Articles: ${itemsToCreate.length} | Prix mis à jour: ${updatedPriceCount} (stock inchangé)`,
+                userId: Number.isInteger(userId) ? userId : null,
+            },
+        });
+
+        return { purchase, updatedPriceCount };
+    });
+});
+
+// UPDATE EXISTING SUPPLIER FACTURE (Re-open, add/remove items, edit totals/prices)
+// HARD CONSTRAINT: Strictly updates ONLY costPrice and sellingPrice — NEVER touches Product.stock!
+ipcMain.handle("update-supplier-facture", async (event, payload) => {
+    const purchaseId = parseInt(payload?.id, 10);
+    const supplierId = parseInt(payload?.supplierId, 10);
+    if (!Number.isInteger(purchaseId)) throw new Error("Facture invalide");
+    if (!Number.isInteger(supplierId)) throw new Error("Fournisseur invalide / مورد غير صالح");
+
+    const existingPurchase = await prisma.purchase.findUnique({ where: { id: purchaseId } });
+    if (!existingPurchase) throw new Error("Facture introuvable");
+    if (existingPurchase.status === 'PAYMENT') {
+        throw new Error("Les versements ne peuvent pas être modifiés comme facture");
+    }
+
+    const rawItems = Array.isArray(payload?.items) ? payload.items : [];
+    const discount = Math.max(0, roundMoney(Number(payload?.discount) || 0));
+    const parsedPaperTotal =
+        payload?.paperTotal !== null && payload?.paperTotal !== undefined && payload?.paperTotal !== ''
+            ? roundMoney(Math.max(0, Number(payload.paperTotal) || 0))
+            : null;
+    const status = ['PAID', 'PARTIAL', 'UNPAID'].includes(payload?.status) ? payload.status : 'UNPAID';
+    const invoiceNumber = payload?.invoiceNumber ? String(payload.invoiceNumber).trim() : null;
+    const userId = payload?.userId ? parseInt(payload.userId, 10) : null;
+
+    const normalizedItems = [];
+    let computedSubtotal = 0;
+
+    for (const row of rawItems) {
+        const mode = row?.mode === 'PACK' ? 'PACK' : 'UNIT';
+        const qty = Math.max(0.01, Number(row?.quantity) || 0);
+        const unitsPerPack = mode === 'PACK' ? Math.max(1, Number(row?.unitsPerPack) || 1) : 1;
+        const totalUnits = roundMoney(qty * unitsPerPack);
+        const invoiceLinePrice = Math.max(0, roundMoney(Number(row?.invoiceLinePrice) || 0));
+        const invoiceUnitCost = mode === 'PACK'
+            ? roundMoney(invoiceLinePrice / unitsPerPack)
+            : invoiceLinePrice;
+        const lineTotal = roundMoney(qty * invoiceLinePrice);
+        const previousCostPrice = Math.max(0, roundMoney(Number(row?.previousCostPrice) || 0));
+        const newSellingPrice =
+            row?.newSellingPrice !== null && row?.newSellingPrice !== undefined && row?.newSellingPrice !== ''
+                ? Math.max(0, roundMoney(Number(row.newSellingPrice) || 0))
+                : null;
+        const priceVariance = roundMoney((invoiceUnitCost - previousCostPrice) * totalUnits);
+
+        computedSubtotal = roundMoney(computedSubtotal + lineTotal);
+        normalizedItems.push({
+            productId: row?.productId ? parseInt(row.productId, 10) : null,
+            productName: String(row?.productName || 'Article').trim(),
+            barcode: row?.barcode ? String(row.barcode).trim() : null,
+            mode,
+            quantity: qty,
+            unitsPerPack,
+            totalUnits,
+            previousCostPrice,
+            invoiceUnitCost,
+            invoiceLinePrice,
+            lineTotal,
+            newSellingPrice,
+            priceVariance,
+            applyPriceUpdate: Boolean(row?.applyPriceUpdate),
+        });
+    }
+
+    const baseTotal = parsedPaperTotal !== null && parsedPaperTotal > 0 ? parsedPaperTotal : computedSubtotal;
+    const netTotal = roundMoney(Math.max(0, baseTotal - discount));
+    if (netTotal <= 0 && normalizedItems.length === 0) {
+        throw new Error("Veuillez saisir le total facture ou scanner au moins un article");
+    }
+
+    let paidAmount = 0;
+    if (status === 'PAID') {
+        paidAmount = netTotal;
+    } else if (status === 'PARTIAL') {
+        paidAmount = Math.min(netTotal, Math.max(0, roundMoney(Number(payload?.paidAmount) || 0)));
+    }
+
+    return await prisma.$transaction(async (tx) => {
+        let updatedPriceCount = 0;
+        const itemsToCreate = [];
+
+        for (const item of normalizedItems) {
+            let applied = false;
+            if (item.applyPriceUpdate && item.productId) {
+                const existingProd = await tx.product.findUnique({ where: { id: item.productId } });
+                if (existingProd) {
+                    // STRICT FIELD WHITELIST — NEVER include `stock` here!
+                    const priceOnlyData = {};
+                    if (
+                        Number.isFinite(item.invoiceUnitCost) &&
+                        item.invoiceUnitCost >= 0 &&
+                        Math.abs(item.invoiceUnitCost - Number(existingProd.costPrice || 0)) > 0.001
+                    ) {
+                        priceOnlyData.costPrice = item.invoiceUnitCost;
+                    }
+                    if (
+                        item.newSellingPrice !== null &&
+                        Number.isFinite(item.newSellingPrice) &&
+                        item.newSellingPrice >= 0 &&
+                        Math.abs(item.newSellingPrice - Number(existingProd.sellingPrice || 0)) > 0.001
+                    ) {
+                        priceOnlyData.sellingPrice = item.newSellingPrice;
+                    }
+                    if (Object.keys(priceOnlyData).length > 0) {
+                        await tx.product.update({
+                            where: { id: existingProd.id },
+                            data: priceOnlyData,
+                        });
+                        updatedPriceCount++;
+                        applied = true;
+                    }
+                }
+            }
+
+            itemsToCreate.push({
+                productId: item.productId,
+                productName: item.productName,
+                barcode: item.barcode,
+                mode: item.mode,
+                quantity: item.quantity,
+                unitsPerPack: item.unitsPerPack,
+                totalUnits: item.totalUnits,
+                previousCostPrice: item.previousCostPrice,
+                invoiceUnitCost: item.invoiceUnitCost,
+                invoiceLinePrice: item.invoiceLinePrice,
+                lineTotal: item.lineTotal,
+                newSellingPrice: item.newSellingPrice,
+                priceVariance: item.priceVariance,
+                pricesApplied: applied,
+            });
+        }
+
+        await tx.purchaseItem.deleteMany({ where: { purchaseId } });
+
+        const purchase = await tx.purchase.update({
+            where: { id: purchaseId },
+            data: {
+                supplierId,
+                totalAmount: netTotal,
+                paperTotal: parsedPaperTotal,
+                discount,
+                paidAmount,
+                status,
+                invoiceNumber,
+                items: itemsToCreate.length > 0 ? { create: itemsToCreate } : undefined,
+            },
+            include: { items: true },
+        });
+
+        await tx.auditLog.create({
+            data: {
+                action: 'SUPPLIER_FACTURE_UPDATE',
+                details: `Modification BL ${invoiceNumber || '#' + purchase.id} | ${existingPurchase.totalAmount} DA -> ${netTotal} DA | Articles: ${itemsToCreate.length} | Prix MAJ: ${updatedPriceCount} (stock inchangé)`,
+                userId: Number.isInteger(userId) ? userId : null,
+            },
+        });
+
+        return { purchase, updatedPriceCount };
+    });
+});
+
+// DELETE PURCHASE / FACTURE (Cascade deletes PurchaseItem rows; NEVER modifies Product.stock)
+ipcMain.handle("delete-purchase", async (event, arg) => {
+    const id = parseInt(typeof arg === 'object' ? arg.id : arg, 10);
+    const userId = typeof arg === 'object' && arg.userId ? parseInt(arg.userId, 10) : null;
+    if (!Number.isInteger(id)) throw new Error("Facture invalide");
+
+    const existing = await prisma.purchase.findUnique({
+        where: { id },
+        include: { supplier: { select: { name: true } } },
+    });
+    if (!existing) return { success: false };
+
+    await prisma.$transaction(async (tx) => {
+        await tx.purchaseItem.deleteMany({ where: { purchaseId: id } });
+        await tx.purchase.delete({ where: { id } });
+        await tx.auditLog.create({
+            data: {
+                action: 'DELETE_PURCHASE',
+                details: `Suppression ${existing.status === 'PAYMENT' ? 'Versement' : 'Facture BL ' + (existing.invoiceNumber || '#' + id)} (${existing.supplier?.name || ''}) — ${existing.status === 'PAYMENT' ? existing.paidAmount : existing.totalAmount} DA`,
+                userId: Number.isInteger(userId) ? userId : null,
+            },
+        });
+    });
+
+    return { success: true };
+});
 
 // DELETE SUPPLIER — supports force delete with cascade
 ipcMain.handle("delete-supplier", async (event, arg) => {

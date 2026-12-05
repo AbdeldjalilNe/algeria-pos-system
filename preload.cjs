@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getProducts: () => ipcRenderer.invoke('get-products'),
   getProductsPaginated: (params) => ipcRenderer.invoke('get-products-paginated', params),
   getProductByBarcode: (barcode) => ipcRenderer.invoke('get-product-by-barcode', barcode),
+  getPinnedProducts: () => ipcRenderer.invoke('get-pinned-products'),
+  togglePinProduct: (data) => ipcRenderer.invoke('toggle-pin-product', data),
   getLowStockAlerts: () => ipcRenderer.invoke('get-low-stock-alerts'),
   getCategories: () => ipcRenderer.invoke('get-categories'),
   createProduct: (data) => ipcRenderer.invoke('create-product', data),
@@ -41,6 +43,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   createSupplier: (data) => ipcRenderer.invoke('create-supplier', data),
   deleteSupplier: (data) => ipcRenderer.invoke('delete-supplier', data),
   addPurchase: (data) => ipcRenderer.invoke('add-purchase', data),
+  saveSupplierFacture: (data) => ipcRenderer.invoke('save-supplier-facture', data),
+  updateSupplierFacture: (data) => ipcRenderer.invoke('update-supplier-facture', data),
+  deletePurchase: (data) => ipcRenderer.invoke('delete-purchase', data),
 
   // Auth & Users
   login: (creds) => ipcRenderer.invoke('login', creds),

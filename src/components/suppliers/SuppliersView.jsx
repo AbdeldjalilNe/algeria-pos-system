@@ -1,8 +1,35 @@
-import { useState, useEffect, useMemo } from 'react';
-import { Truck, PackagePlus, Search, Plus, HandCoins, Trash2 } from 'lucide-react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import {
+  Truck,
+  PackagePlus,
+  Search,
+  Plus,
+  HandCoins,
+  Trash2,
+  AlertTriangle,
+  CheckCircle2,
+  ArrowLeft,
+  Lock,
+  Barcode,
+  Box,
+  FileText,
+  TrendingUp,
+  TrendingDown,
+  Eye,
+  Pencil,
+  X,
+} from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import Modal from '../ui/Modal';
+import { normalizeScannedBarcode } from '../../utils/barcode';
+import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
+
+function roundMoney(val) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return 0;
+  return Math.round((n + Number.EPSILON) * 100) / 100;
+}
 
 export default function SuppliersView() {
   const { t, tr, currency, locale, user, validateAlgerianPhone } = useAppContext();
@@ -10,45 +37,584 @@ export default function SuppliersView() {
   const [suppliers, setSuppliers] = useState([]);
   const [selectedSupplier, setSelectedSupplier] = useState(null);
 
+  // Modals
   const [showAddSupplier, setShowAddSupplier] = useState(false);
-  const [showPurchaseModal, setShowPurchaseModal] = useState(false);
   const [showVersementModal, setShowVersementModal] = useState(false);
+  const [viewingPurchase, setViewingPurchase] = useState(null);
 
-  const [amount, setAmount] = useState('');
+  // Quick-Create Product mini-modal (for unknown barcodes scanned inside Facture Audit)
+  const [quickCreateBarcode, setQuickCreateBarcode] = useState(null);
+  const [quickCreateForm, setQuickCreateForm] = useState({ name: '', costPrice: '', sellingPrice: '' });
+  const [quickCreateSaving, setQuickCreateSaving] = useState(false);
+
+  // Versement & New Supplier forms
   const [versementAmount, setVersementAmount] = useState('');
-  const [invoiceNumber, setInvoiceNumber] = useState('');
-  const [paidStatus, setPaidStatus] = useState('UNPAID');
-  const [paidAmount, setPaidAmount] = useState('');
-
   const [newSupplier, setNewSupplier] = useState({ name: '', phone: '' });
   const [dialogConfig, setDialogConfig] = useState({ isOpen: false, title: '', message: '', type: 'INFO', onConfirm: null });
 
-  const loadSuppliers = async () => {
-    if (window.electronAPI) {
-      try {
-        const data = await window.electronAPI.getSuppliers();
-        const enriched = data.map((s) => {
-          const totalUnpaid = s.purchases.reduce((sum, p) => sum + (p.totalAmount - p.paidAmount), 0);
-          return { ...s, totalUnpaid };
-        });
-        setSuppliers(enriched);
-        if (selectedSupplier) {
-          setSelectedSupplier(enriched.find((s) => s.id === selectedSupplier.id) || null);
-        }
-      } catch (err) {
-        console.error(err);
+  // --- Feature 2: Supplier Facture Verification & Price Audit Workspace ---
+  const [factureMode, setFactureMode] = useState(false);
+  const [editingFactureId, setEditingFactureId] = useState(null);
+  const [factureSupplierId, setFactureSupplierId] = useState('');
+  const [invoiceNumber, setInvoiceNumber] = useState('');
+  const [paperTotal, setPaperTotal] = useState('');
+  const [discount, setDiscount] = useState('0');
+  const [paidStatus, setPaidStatus] = useState('PAID');
+  const [paidAmount, setPaidAmount] = useState('');
+  const [factureItems, setFactureItems] = useState([]);
+  const [savingFacture, setSavingFacture] = useState(false);
+
+  // Facture Scan / Search Bar state
+  const [factureSearch, setFactureSearch] = useState('');
+  const [factureSearchResults, setFactureSearchResults] = useState([]);
+  const [showSearchDropdown, setShowSearchDropdown] = useState(false);
+  const [unknownBarcodeAlert, setUnknownBarcodeAlert] = useState('');
+
+  const factureScanRef = useRef(null);
+  const searchDropdownRef = useRef(null);
+
+  const focusFactureScan = useCallback((select = false) => {
+    setTimeout(() => {
+      const el = factureScanRef.current;
+      if (el) {
+        el.focus();
+        if (select) el.select();
       }
+    }, 40);
+  }, []);
+
+  const loadSuppliers = useCallback(async (preferredSupplierId = null) => {
+    if (!window.electronAPI) return;
+    try {
+      const data = await window.electronAPI.getSuppliers();
+      const enriched = data.map((s) => {
+        const totalUnpaid = roundMoney(
+          (s.purchases || []).reduce((sum, p) => sum + (Number(p.totalAmount || 0) - Number(p.paidAmount || 0)), 0)
+        );
+        return { ...s, totalUnpaid };
+      });
+      setSuppliers(enriched);
+      setSelectedSupplier((prev) => {
+        const targetId = preferredSupplierId || prev?.id;
+        return targetId ? enriched.find((s) => s.id === targetId) || null : null;
+      });
+    } catch (err) {
+      console.error(err);
     }
-  };
+  }, []);
 
   useEffect(() => {
     loadSuppliers();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadSuppliers]);
+
+  // Debounced product lookup inside Facture Audit (shows wholesale buying price!)
+  useEffect(() => {
+    if (!factureMode) return;
+    const q = normalizeScannedBarcode(factureSearch, { minLengthForSearch: 4 });
+    if (!q.trim()) {
+      setFactureSearchResults([]);
+      setShowSearchDropdown(false);
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (!window.electronAPI?.getProductsPaginated) return;
+      try {
+        const res = await window.electronAPI.getProductsPaginated({
+          search: q,
+          page: 1,
+          pageSize: 12,
+        });
+        if (!cancelled) {
+          setFactureSearchResults(res.items || []);
+          setShowSearchDropdown(true);
+        }
+      } catch (err) {
+        console.error('Facture product search error:', err);
+      }
+    }, 120);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [factureMode, factureSearch]);
+
+  useEffect(() => {
+    const handleClickOutside = (e) => {
+      if (searchDropdownRef.current && !searchDropdownRef.current.contains(e.target)) {
+        setShowSearchDropdown(false);
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  // Add or increment a product in the Facture Audit table
+  const addProductToFacture = useCallback((product) => {
+    if (!product) return;
+    setUnknownBarcodeAlert('');
+    setFactureItems((prev) => {
+      const idx = prev.findIndex((row) => row.productId === product.id);
+      if (idx !== -1) {
+        return prev.map((row, i) =>
+          i === idx ? { ...row, quantity: roundMoney((Number(row.quantity) || 0) + 1) } : row
+        );
+      }
+      const stockCost = roundMoney(Number(product.costPrice) || 0);
+      const stockSell = roundMoney(Number(product.sellingPrice) || 0);
+      return [
+        ...prev,
+        {
+          rowKey: `row_${product.id}_${Date.now()}`,
+          productId: product.id,
+          productName: product.name,
+          barcode: product.barcode || '',
+          mode: 'UNIT', // 'UNIT' | 'PACK'
+          quantity: 1,
+          unitsPerPack: 6,
+          previousCostPrice: stockCost,
+          originalSellingPrice: stockSell,
+          invoiceLinePrice: stockCost,
+          newSellingPrice: stockSell,
+          applyPriceUpdate: false,
+          userToggledApply: false,
+        },
+      ];
+    });
+    setFactureSearch('');
+    setShowSearchDropdown(false);
+    focusFactureScan();
+  }, [focusFactureScan]);
+
+  // Barcode scan lookup inside Facture Workspace (with immediate Unknown Product red alert!)
+  const handleFactureBarcodeLookup = useCallback(
+    async (rawCode) => {
+      const code = normalizeScannedBarcode(rawCode, { minLengthForSearch: 1 });
+      if (!code || !window.electronAPI?.getProductByBarcode) return;
+
+      const exact = await window.electronAPI.getProductByBarcode(code);
+      if (exact) {
+        addProductToFacture(exact);
+        return;
+      }
+
+      // Unknown product alert!
+      setUnknownBarcodeAlert(code);
+      setFactureSearch('');
+      setShowSearchDropdown(false);
+      focusFactureScan();
+    },
+    [addProductToFacture, focusFactureScan]
+  );
+
+  // Global capture-phase HID barcode scanner inside Facture Mode
+  const modalBlockingScan = Boolean(showAddSupplier || quickCreateBarcode || dialogConfig.isOpen);
+  useBarcodeScanner({
+    enabled: factureMode && !modalBlockingScan,
+    onScan: (code) => handleFactureBarcodeLookup(code),
+    onBurstRescue: (code, activeEl) => {
+      activeEl?.blur?.();
+      handleFactureBarcodeLookup(code);
+    },
+  });
+
+  // F4 focuses scan bar inside Facture workspace
+  useEffect(() => {
+    if (!factureMode || modalBlockingScan) return;
+    const onKey = (e) => {
+      if (e.key === 'F4') {
+        e.preventDefault();
+        setFactureSearch('');
+        focusFactureScan();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [factureMode, modalBlockingScan, focusFactureScan]);
+
+  const openNewFactureWorkspace = (supplier = null) => {
+    const target = supplier || selectedSupplier || suppliers[0] || null;
+    const randomBL = 'BL-' + Math.random().toString(36).substring(2, 7).toUpperCase();
+    setEditingFactureId(null);
+    setFactureSupplierId(target ? String(target.id) : '');
+    setInvoiceNumber(randomBL);
+    setPaperTotal('');
+    setDiscount('0');
+    setPaidStatus('PAID');
+    setPaidAmount('');
+    setFactureItems([]);
+    setFactureSearch('');
+    setUnknownBarcodeAlert('');
+    setFactureMode(true);
+    focusFactureScan();
+  };
+
+  const openEditFactureWorkspace = (purchase) => {
+    if (!purchase || purchase.status === 'PAYMENT') return;
+    setViewingPurchase(null);
+    setEditingFactureId(purchase.id);
+    setFactureSupplierId(String(purchase.supplierId || selectedSupplier?.id || ''));
+    setInvoiceNumber(purchase.invoiceNumber || '');
+    const initialPaper =
+      purchase.paperTotal !== null && purchase.paperTotal !== undefined
+        ? String(purchase.paperTotal)
+        : String(roundMoney(Number(purchase.totalAmount || 0) + Number(purchase.discount || 0)));
+    setPaperTotal(initialPaper);
+    setDiscount(String(purchase.discount ?? 0));
+    setPaidStatus(['PAID', 'PARTIAL', 'UNPAID'].includes(purchase.status) ? purchase.status : 'UNPAID');
+    setPaidAmount(purchase.status === 'PARTIAL' ? String(purchase.paidAmount ?? '') : '');
+    setFactureItems(
+      (purchase.items || []).map((item, idx) => {
+        const liveCost =
+          item.product && Number.isFinite(Number(item.product.costPrice))
+            ? roundMoney(Number(item.product.costPrice))
+            : roundMoney(Number(item.previousCostPrice) || 0);
+        const liveSell =
+          item.product && Number.isFinite(Number(item.product.sellingPrice))
+            ? roundMoney(Number(item.product.sellingPrice))
+            : roundMoney(Number(item.newSellingPrice) || 0);
+        return {
+          rowKey: `edit_${item.id || idx}_${Date.now()}`,
+          productId: item.productId || null,
+          productName: item.productName || 'Article',
+          barcode: item.barcode || '',
+          mode: item.mode === 'PACK' ? 'PACK' : 'UNIT',
+          quantity: Number(item.quantity) || 1,
+          unitsPerPack: Math.max(1, Number(item.unitsPerPack) || (item.mode === 'PACK' ? 6 : 1)),
+          previousCostPrice: liveCost,
+          originalSellingPrice: liveSell,
+          invoiceLinePrice: roundMoney(Number(item.invoiceLinePrice) || 0),
+          newSellingPrice:
+            item.newSellingPrice !== null && item.newSellingPrice !== undefined
+              ? roundMoney(Number(item.newSellingPrice))
+              : liveSell,
+          applyPriceUpdate: false,
+          userToggledApply: false,
+        };
+      })
+    );
+    setFactureSearch('');
+    setUnknownBarcodeAlert('');
+    setFactureMode(true);
+    focusFactureScan();
+  };
+
+  const handleDeletePurchase = (purchase, e = null) => {
+    if (e) e.stopPropagation();
+    if (!purchase || !window.electronAPI?.deletePurchase) return;
+    const isPayment = purchase.status === 'PAYMENT';
+    setDialogConfig({
+      isOpen: true,
+      title: isPayment
+        ? tr('حذف التسديد', 'Supprimer le versement', 'Delete Payment')
+        : tr('حذف الفاتورة', 'Supprimer la facture', 'Delete Facture'),
+      message: isPayment
+        ? tr(
+            `هل تريد حذف هذا التسديد بقيمة ${Number(purchase.paidAmount).toLocaleString()} دج؟ سيتم تحديث رصيد المورد تلقائياً.`,
+            `Supprimer ce versement de ${Number(purchase.paidAmount).toLocaleString()} DA ? Le solde fournisseur sera recalculé.`,
+            `Delete this payment of ${Number(purchase.paidAmount).toLocaleString()} DZD? Supplier balance will update.`
+          )
+        : tr(
+            `هل أنت متأكد من حذف الفاتورة ${purchase.invoiceNumber || '#' + purchase.id} بقيمة ${Number(purchase.totalAmount).toLocaleString()} دج؟ (كميات المخزون لن تتأثر)`,
+            `Voulez-vous vraiment supprimer la facture ${purchase.invoiceNumber || '#' + purchase.id} (${Number(purchase.totalAmount).toLocaleString()} DA) ? Le stock ne sera pas modifié.`,
+            `Are you sure you want to delete facture ${purchase.invoiceNumber || '#' + purchase.id} (${Number(purchase.totalAmount).toLocaleString()} DZD)? Stock will not change.`
+          ),
+      type: 'DANGER',
+      onConfirm: async () => {
+        try {
+          await window.electronAPI.deletePurchase({ id: purchase.id, userId: user?.id || null });
+          setViewingPurchase((cur) => (cur?.id === purchase.id ? null : cur));
+          if (editingFactureId === purchase.id) {
+            setEditingFactureId(null);
+            setFactureMode(false);
+          }
+          await loadSuppliers(selectedSupplier?.id || purchase.supplierId);
+          window.dispatchEvent(new CustomEvent('sales-updated'));
+        } catch (err) {
+          setDialogConfig({
+            isOpen: true,
+            title: t('error'),
+            message: err.message,
+            type: 'DANGER',
+            onConfirm: null,
+          });
+        }
+      },
+    });
+  };
+
+  // Update a single line in the Facture table & auto-flag applyPriceUpdate when prices change
+  const updateFactureRow = (rowKey, patch) => {
+    setFactureItems((prev) =>
+      prev.map((row) => {
+        if (row.rowKey !== rowKey) return row;
+        const next = { ...row, ...patch };
+        const qty = Math.max(0, Number(next.quantity) || 0);
+        const packSize = next.mode === 'PACK' ? Math.max(1, Number(next.unitsPerPack) || 1) : 1;
+        const linePrice = Math.max(0, Number(next.invoiceLinePrice) || 0);
+        const unitCost = next.mode === 'PACK' ? roundMoney(linePrice / packSize) : roundMoney(linePrice);
+        const newSell = Math.max(0, Number(next.newSellingPrice) || 0);
+        const costChanged = Math.abs(unitCost - row.previousCostPrice) > 0.001;
+        const sellChanged = Math.abs(newSell - row.originalSellingPrice) > 0.001;
+
+        if (!next.userToggledApply) {
+          next.applyPriceUpdate = costChanged || sellChanged;
+        }
+        next.quantity = qty >= 0 ? next.quantity : 0;
+        return next;
+      })
+    );
+  };
+
+  const toggleRowMode = (rowKey, targetMode) => {
+    setFactureItems((prev) =>
+      prev.map((row) => {
+        if (row.rowKey !== rowKey || row.mode === targetMode) return row;
+        const packSize = Math.max(1, Number(row.unitsPerPack) || 6);
+        const currentPrice = Math.max(0, Number(row.invoiceLinePrice) || 0);
+        const convertedPrice =
+          targetMode === 'PACK'
+            ? roundMoney(currentPrice * packSize)
+            : roundMoney(currentPrice / packSize);
+        return {
+          ...row,
+          mode: targetMode,
+          unitsPerPack: packSize,
+          invoiceLinePrice: convertedPrice,
+        };
+      })
+    );
+  };
+
+  const removeFactureRow = (rowKey) => {
+    setFactureItems((prev) => prev.filter((r) => r.rowKey !== rowKey));
+  };
+
+  // Live audit calculations (pure — no outer mutation inside .map)
+  const auditSummary = useMemo(() => {
+    const computedRows = factureItems.map((row) => {
+      const qty = Math.max(0, Number(row.quantity) || 0);
+      const packSize = row.mode === 'PACK' ? Math.max(1, Number(row.unitsPerPack) || 1) : 1;
+      const totalUnits = roundMoney(qty * packSize);
+      const linePrice = Math.max(0, Number(row.invoiceLinePrice) || 0);
+      const invoiceUnitCost = row.mode === 'PACK' ? roundMoney(linePrice / packSize) : roundMoney(linePrice);
+      const lineTotal = roundMoney(qty * linePrice);
+      const stockLineTotal = roundMoney(totalUnits * row.previousCostPrice);
+      const unitDelta = roundMoney(invoiceUnitCost - row.previousCostPrice);
+      const lineDelta = roundMoney(unitDelta * totalUnits);
+      const sellPrice = Math.max(0, Number(row.newSellingPrice) || 0);
+      const marginPct =
+        invoiceUnitCost > 0
+          ? Math.round(((sellPrice - invoiceUnitCost) / invoiceUnitCost) * 100)
+          : sellPrice > 0
+          ? 100
+          : 0;
+      const isLoss = invoiceUnitCost > 0 && sellPrice <= invoiceUnitCost;
+
+      const priceActuallyChanged =
+        Math.abs(invoiceUnitCost - row.previousCostPrice) > 0.001 ||
+        Math.abs(sellPrice - row.originalSellingPrice) > 0.001;
+
+      return {
+        ...row,
+        packSize,
+        totalUnits,
+        invoiceUnitCost,
+        lineTotal,
+        stockLineTotal,
+        unitDelta,
+        lineDelta,
+        marginPct,
+        isLoss,
+        priceActuallyChanged,
+      };
+    });
+
+    const linesSubtotal = roundMoney(computedRows.reduce((s, r) => s + r.lineTotal, 0));
+    const stockBaselineSubtotal = roundMoney(computedRows.reduce((s, r) => s + r.stockLineTotal, 0));
+    const priceHikeCount = computedRows.filter((r) => r.unitDelta > 0.001).length;
+    const priceDropCount = computedRows.filter((r) => r.unitDelta < -0.001).length;
+    const lossMarginCount = computedRows.filter((r) => r.isLoss).length;
+    const pricesToUpdateCount = computedRows.filter((r) => r.applyPriceUpdate && r.priceActuallyChanged).length;
+
+    const discountNum = Math.max(0, roundMoney(Number(discount) || 0));
+    const parsedPaper = paperTotal !== '' && Number.isFinite(parseFloat(paperTotal))
+      ? roundMoney(Math.max(0, parseFloat(paperTotal)))
+      : null;
+    const netLinesTotal = roundMoney(Math.max(0, linesSubtotal - discountNum));
+    const netPaperTotal = parsedPaper !== null ? roundMoney(Math.max(0, parsedPaper - discountNum)) : null;
+    const paperVariance = parsedPaper !== null ? roundMoney(parsedPaper - linesSubtotal) : null;
+    const costDrift = roundMoney(linesSubtotal - stockBaselineSubtotal);
+
+    return {
+      computedRows,
+      linesSubtotal,
+      stockBaselineSubtotal,
+      discountNum,
+      parsedPaper,
+      netLinesTotal,
+      netPaperTotal,
+      paperVariance,
+      costDrift,
+      priceHikeCount,
+      priceDropCount,
+      lossMarginCount,
+      pricesToUpdateCount,
+    };
+  }, [factureItems, paperTotal, discount]);
+
+  const handleQuickCreateProduct = async (e) => {
+    e.preventDefault();
+    if (!quickCreateBarcode || !quickCreateForm.name.trim() || !window.electronAPI?.createProduct) return;
+    const cost = Math.max(0, roundMoney(parseFloat(quickCreateForm.costPrice) || 0));
+    const sell = Math.max(0, roundMoney(parseFloat(quickCreateForm.sellingPrice) || 0));
+    setQuickCreateSaving(true);
+    try {
+      const created = await window.electronAPI.createProduct({
+        barcode: quickCreateBarcode,
+        name: quickCreateForm.name.trim(),
+        costPrice: cost,
+        sellingPrice: sell,
+        stock: 0, // Hard constraint: never mutate/invent stock quantity from Suppliers tab
+        alertStock: 5,
+      });
+      if (created?._duplicate && created.existing) {
+        addProductToFacture(created.existing);
+      } else {
+        addProductToFacture(created);
+      }
+      setQuickCreateBarcode(null);
+      setQuickCreateForm({ name: '', costPrice: '', sellingPrice: '' });
+      setUnknownBarcodeAlert('');
+    } catch (err) {
+      setDialogConfig({
+        isOpen: true,
+        title: t('error'),
+        message: err.message,
+        type: 'DANGER',
+        onConfirm: null,
+      });
+    } finally {
+      setQuickCreateSaving(false);
+    }
+  };
+
+  const handleSaveFacture = async () => {
+    if (!factureSupplierId) {
+      setDialogConfig({
+        isOpen: true,
+        title: t('error'),
+        message: tr('يرجى اختيار مورد أولاً', 'Veuillez sélectionner un fournisseur', 'Please select a supplier first'),
+        type: 'DANGER',
+        onConfirm: null,
+      });
+      return;
+    }
+
+    const effectiveTotal = auditSummary.netPaperTotal !== null && auditSummary.netPaperTotal > 0
+      ? auditSummary.netPaperTotal
+      : auditSummary.netLinesTotal;
+
+    if (effectiveTotal <= 0 && factureItems.length === 0) {
+      setDialogConfig({
+        isOpen: true,
+        title: t('error'),
+        message: tr(
+          'أدخل إجمالي الفاتورة الورقية أو امسح منتجاً واحداً على الأقل',
+          'Saisissez le total facture papier ou scannez au moins un article',
+          'Enter the paper facture total or scan at least one item'
+        ),
+        type: 'DANGER',
+        onConfirm: null,
+      });
+      return;
+    }
+
+    if (paidStatus === 'PARTIAL') {
+      const paidNum = parseFloat(paidAmount);
+      if (!Number.isFinite(paidNum) || paidNum <= 0 || paidNum > effectiveTotal) {
+        setDialogConfig({
+          isOpen: true,
+          title: t('error'),
+          message: tr(
+            'يرجى إدخال مبلغ دفع جزئي صحيح',
+            'Veuillez saisir un montant partiel valide',
+            'Please enter a valid partial payment amount'
+          ),
+          type: 'DANGER',
+          onConfirm: null,
+        });
+        return;
+      }
+    }
+
+    const isEditing = Boolean(editingFactureId);
+    if (isEditing ? !window.electronAPI?.updateSupplierFacture : !window.electronAPI?.saveSupplierFacture) return;
+    setSavingFacture(true);
+    try {
+      const payload = {
+        ...(isEditing ? { id: editingFactureId } : {}),
+        supplierId: parseInt(factureSupplierId, 10),
+        invoiceNumber: invoiceNumber.trim() || null,
+        paperTotal: auditSummary.parsedPaper,
+        discount: auditSummary.discountNum,
+        status: paidStatus,
+        paidAmount: paidStatus === 'PARTIAL' ? parseFloat(paidAmount) : undefined,
+        userId: user?.id || null,
+        items: auditSummary.computedRows.map((r) => ({
+          productId: r.productId,
+          productName: r.productName,
+          barcode: r.barcode,
+          mode: r.mode,
+          quantity: Number(r.quantity) || 1,
+          unitsPerPack: r.packSize,
+          previousCostPrice: r.previousCostPrice,
+          invoiceLinePrice: Number(r.invoiceLinePrice) || 0,
+          newSellingPrice: Number(r.newSellingPrice) || 0,
+          applyPriceUpdate: Boolean(r.applyPriceUpdate),
+        })),
+      };
+
+      const res = isEditing
+        ? await window.electronAPI.updateSupplierFacture(payload)
+        : await window.electronAPI.saveSupplierFacture(payload);
+      await loadSuppliers(parseInt(factureSupplierId, 10));
+      setEditingFactureId(null);
+      setFactureMode(false);
+      window.dispatchEvent(new CustomEvent('sales-updated'));
+
+      setDialogConfig({
+        isOpen: true,
+        title: t('success'),
+        message: isEditing
+          ? tr(
+              `تم تحديث الفاتورة بنجاح! تم تعديل أسعار ${res?.updatedPriceCount || 0} منتج (كميات المخزون لم تتغير).`,
+              `Facture modifiée avec succès ! ${res?.updatedPriceCount || 0} prix produit(s) mis à jour (quantités en stock inchangées).`,
+              `Facture updated! Updated prices on ${res?.updatedPriceCount || 0} product(s) (stock quantities untouched).`
+            )
+          : tr(
+              `تم تسجيل الفاتورة بنجاح! تم تحديث أسعار ${res?.updatedPriceCount || 0} منتج (كميات المخزون لم تتغير).`,
+              `Facture enregistrée avec succès ! ${res?.updatedPriceCount || 0} prix produit(s) mis à jour (quantités en stock inchangées).`,
+              `Facture saved! Updated prices on ${res?.updatedPriceCount || 0} product(s) (stock quantities untouched).`
+            ),
+        type: 'SUCCESS',
+        onConfirm: null,
+      });
+    } catch (err) {
+      setDialogConfig({
+        isOpen: true,
+        title: t('error'),
+        message: err.message,
+        type: 'DANGER',
+        onConfirm: null,
+      });
+    } finally {
+      setSavingFacture(false);
+    }
+  };
 
   const handleAddSupplier = async (e) => {
     if (e) e.preventDefault();
-
     if (newSupplier.phone && !validateAlgerianPhone(newSupplier.phone)) {
       setDialogConfig({
         isOpen: true,
@@ -62,13 +628,16 @@ export default function SuppliersView() {
 
     if (window.electronAPI) {
       try {
-        await window.electronAPI.createSupplier({
-          name: newSupplier.name,
-          phone: newSupplier.phone || null,
+        const created = await window.electronAPI.createSupplier({
+          name: newSupplier.name.trim(),
+          phone: newSupplier.phone.trim() || null,
         });
         setShowAddSupplier(false);
         setNewSupplier({ name: '', phone: '' });
-        loadSuppliers();
+        await loadSuppliers(created?.id);
+        if (factureMode && created?.id) {
+          setFactureSupplierId(String(created.id));
+        }
       } catch (err) {
         setDialogConfig({
           isOpen: true,
@@ -81,34 +650,9 @@ export default function SuppliersView() {
     }
   };
 
-  const handleAddPurchase = async (e) => {
-    if (e) e.preventDefault();
-    if (window.electronAPI && selectedSupplier) {
-      const total = parseFloat(amount);
-      let paid = 0;
-      if (paidStatus === 'PAID') paid = total;
-      else if (paidStatus === 'PARTIAL') paid = parseFloat(paidAmount);
-
-      await window.electronAPI.addPurchase({
-        supplierId: parseInt(selectedSupplier.id, 10),
-        totalAmount: total,
-        paidAmount: paid,
-        status: paidStatus,
-        invoiceNumber: invoiceNumber || null,
-      });
-
-      setShowPurchaseModal(false);
-      setAmount('');
-      setPaidAmount('');
-      setPaidStatus('UNPAID');
-      setInvoiceNumber('');
-      loadSuppliers();
-    }
-  };
-
   const handleSubmitVersement = async () => {
     const amt = parseFloat(versementAmount);
-    if (!versementAmount || isNaN(amt) || amt <= 0) {
+    if (!versementAmount || Number.isNaN(amt) || amt <= 0) {
       setDialogConfig({
         isOpen: true,
         title: t('error'),
@@ -145,7 +689,7 @@ export default function SuppliersView() {
 
         setShowVersementModal(false);
         setVersementAmount('');
-        loadSuppliers();
+        loadSuppliers(selectedSupplier.id);
 
         setDialogConfig({
           isOpen: true,
@@ -219,9 +763,779 @@ export default function SuppliersView() {
     );
   }, [suppliers, searchTerm]);
 
+  // --- FULL-WIDTH FACTURE VERIFICATION & PRICE AUDIT WORKSPACE ---
+  if (factureMode) {
+    return (
+      <div className="flex flex-col h-full bg-slate-50 dark:bg-slate-900 p-4 lg:p-5 overflow-hidden">
+        {/* Top Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-3 shrink-0">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingFactureId(null);
+                setFactureMode(false);
+              }}
+              className="p-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-brand-500 text-slate-600 dark:text-slate-300 transition-colors"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div>
+              <h1 className="text-xl font-black text-slate-800 dark:text-white flex items-center gap-2 flex-wrap">
+                <FileText className="w-5 h-5 text-brand-500" />
+                {editingFactureId
+                  ? tr(
+                      `تعديل الفاتورة — ${invoiceNumber || '#' + editingFactureId}`,
+                      `Modification Facture — ${invoiceNumber || '#' + editingFactureId}`,
+                      `Editing Facture — ${invoiceNumber || '#' + editingFactureId}`
+                    )
+                  : tr('مراجعة وتدقيق فاتورة المورد', 'Vérification & Audit de Facture Fournisseur', 'Supplier Facture Verification & Price Audit')}
+                {editingFactureId && (
+                  <span className="text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full bg-blue-500/15 text-blue-600 dark:text-blue-400">
+                    {tr('وضع التعديل', 'Mode Modification', 'Edit Mode')}
+                  </span>
+                )}
+              </h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {editingFactureId
+                  ? tr(
+                      'يمكنك إضافة منتجات منسية، حذف أسطر، تعديل الكميات أو الأسعار ثم حفظ التعديلات',
+                      'Ajoutez des articles oubliés, corrigez quantités/prix ou supprimez des lignes puis enregistrez',
+                      'Add missed items, fix quantities/prices, or remove rows, then save changes'
+                    )
+                  : tr(
+                      'امسح السلع من الفاتورة الورقية لكشف فروقات الأسعار وحماية هامش الربح',
+                      'Scannez les articles du BL papier pour détecter les écarts de prix et ajuster vos marges',
+                      'Scan items from the paper voucher to catch supplier price discrepancies and protect margins'
+                    )}
+              </p>
+            </div>
+          </div>
+
+          <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 text-xs font-black flex items-center gap-2">
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            {tr(
+              'الأسعار فقط — كميات المخزون لن تتغير',
+              'Prix uniquement — Quantités en stock NON modifiées',
+              'Prices only — Stock quantities NOT modified'
+            )}
+          </div>
+        </div>
+
+        {/* Facture Metadata Card */}
+        <div className="bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 p-3.5 mb-3 shrink-0 shadow-xs">
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-3">
+              <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">
+                {tr('المورد *', 'Fournisseur *', 'Supplier *')}
+              </label>
+              <div className="flex gap-1.5">
+                <select
+                  value={factureSupplierId}
+                  onChange={(e) => setFactureSupplierId(e.target.value)}
+                  className="flex-1 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-bold outline-none focus:border-brand-500"
+                >
+                  <option value="">{tr('-- اختر مورداً --', '-- Choisir --', '-- Select --')}</option>
+                  {suppliers.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setShowAddSupplier(true)}
+                  title={t('new_supplier')}
+                  className="px-2.5 py-2 rounded-xl bg-brand-500/10 text-brand-600 dark:text-brand-400 hover:bg-brand-500 hover:text-white transition-colors"
+                >
+                  <Plus className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            <div className="md:col-span-2">
+              <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">
+                {tr('رقم الفاتورة / BL', 'N° Facture / BL', 'Invoice / BL #')}
+              </label>
+              <input
+                type="text"
+                value={invoiceNumber}
+                onChange={(e) => setInvoiceNumber(e.target.value)}
+                placeholder="36534"
+                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-2 text-sm font-mono font-bold outline-none focus:border-brand-500"
+              />
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block text-[10px] font-black text-brand-600 dark:text-brand-400 uppercase tracking-wider mb-1">
+                {tr('مجموع الفاتورة الورقية (المجموع دون الديون)', 'Total Facture Papier (Marchandise hors dettes)', 'Paper Facture Subtotal')} ({currency})
+              </label>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={paperTotal}
+                onChange={(e) => setPaperTotal(e.target.value)}
+                placeholder="18370"
+                className="w-full bg-brand-50/40 dark:bg-brand-500/10 border-2 border-brand-500/50 rounded-xl px-3 py-1.5 text-base font-mono font-black text-slate-900 dark:text-white outline-none focus:border-brand-500"
+              />
+            </div>
+
+            <div className="md:col-span-1">
+              <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">
+                {tr('تخفيض', 'Remise', 'Disc.')}
+              </label>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={discount}
+                onChange={(e) => setDiscount(e.target.value)}
+                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-2.5 py-2 text-sm font-mono font-bold outline-none focus:border-brand-500"
+              />
+            </div>
+
+            <div className="md:col-span-3">
+              <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1">
+                {tr('حالة التسديد', 'Paiement', 'Payment')}
+              </label>
+              <div className="flex gap-1.5 items-center">
+                {[
+                  { id: 'PAID', label: tr('مدفوعة', 'Payée', 'Paid') },
+                  { id: 'PARTIAL', label: tr('جزئي', 'Partiel', 'Part') },
+                  { id: 'UNPAID', label: tr('كريدي', 'Crédit', 'Credit') },
+                ].map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setPaidStatus(st.id)}
+                    className={`flex-1 py-2 px-2 rounded-xl text-xs font-bold border transition-colors ${
+                      paidStatus === st.id
+                        ? 'bg-brand-500 text-white border-brand-500 shadow-xs'
+                        : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+                {paidStatus === 'PARTIAL' && (
+                  <input
+                    type="number"
+                    step="any"
+                    min="0"
+                    placeholder={tr('المدفوع', 'Versé', 'Paid')}
+                    value={paidAmount}
+                    onChange={(e) => setPaidAmount(e.target.value)}
+                    className="w-24 bg-orange-50 dark:bg-orange-500/10 border border-orange-300 dark:border-orange-500/30 rounded-xl px-2 py-2 text-xs font-mono font-black outline-none"
+                  />
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* POS-Style Scan/Search Bar + Unknown Barcode Red Alert */}
+        <div className="mb-3 shrink-0 space-y-2">
+          <div className="relative" ref={searchDropdownRef}>
+            <Barcode className="w-5 h-5 absolute start-3.5 top-3 text-brand-500" />
+            <input
+              ref={factureScanRef}
+              type="text"
+              value={factureSearch}
+              onChange={(e) => setFactureSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const trimmed = factureSearch.trim();
+                  if (!trimmed) return;
+                  if (factureSearchResults.length === 1) {
+                    addProductToFacture(factureSearchResults[0]);
+                  } else {
+                    handleFactureBarcodeLookup(trimmed);
+                  }
+                } else if (e.key === 'Escape') {
+                  setFactureSearch('');
+                  setShowSearchDropdown(false);
+                }
+              }}
+              placeholder={tr(
+                'امسح باركود السلعة من الفاتورة أو ابحث بالاسم (يظهر سعر الشراء بالجملة)...',
+                'Scannez un code-barres de la facture ou cherchez par nom (affiche le prix d’achat gros)...',
+                'Scan item barcode from facture or search by name (shows wholesale buying price)...'
+              )}
+              className="w-full bg-white dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 focus:border-brand-500 rounded-2xl ps-11 pe-12 py-2.5 text-sm font-bold outline-none shadow-xs transition-all"
+            />
+            <kbd className="absolute end-3 top-3 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-100 dark:bg-slate-700 text-slate-500">
+              F4
+            </kbd>
+
+            {showSearchDropdown && factureSearchResults.length > 0 && (
+              <div className="absolute top-full start-0 end-0 mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl z-40 max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700">
+                {factureSearchResults.map((prod) => (
+                  <button
+                    key={prod.id}
+                    type="button"
+                    onClick={() => addProductToFacture(prod)}
+                    className="w-full px-4 py-2.5 text-start hover:bg-brand-50 dark:hover:bg-brand-500/10 flex items-center justify-between gap-3 transition-colors"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-slate-800 dark:text-white text-sm truncate">{prod.name}</p>
+                      <p className="text-[11px] font-mono text-slate-400">{prod.barcode || '---'}</p>
+                    </div>
+                    <div className="flex items-center gap-4 shrink-0 font-mono text-xs">
+                      <div className="text-end">
+                        <span className="block text-[10px] text-slate-400">{tr('سعر الشراء', 'Prix Achat', 'Buying')}</span>
+                        <span className="font-black text-blue-600 dark:text-blue-400 text-sm">
+                          {prod.costPrice} {currency}
+                        </span>
+                      </div>
+                      <div className="text-end">
+                        <span className="block text-[10px] text-slate-400">{tr('سعر البيع', 'Prix Vente', 'Selling')}</span>
+                        <span className="font-bold text-brand-600 dark:text-brand-400">
+                          {prod.sellingPrice} {currency}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Immediate Unknown Product Alert + 1-Click Quick-Create */}
+          {unknownBarcodeAlert && (
+            <div className="px-4 py-3 rounded-2xl bg-red-50 dark:bg-red-500/15 border-2 border-red-300 dark:border-red-500/40 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-red-700 dark:text-red-300">
+                <AlertTriangle className="w-5 h-5 shrink-0" />
+                <div className="text-xs font-bold">
+                  <span className="font-black">
+                    {tr('تنبيه: منتج غير موجود في المخزون!', 'Alerte : Article inexistant dans le stock !', 'Alert: Unknown barcode — not in stock!')}
+                  </span>{' '}
+                  <span className="font-mono px-2 py-0.5 rounded bg-red-100 dark:bg-red-900/50">{unknownBarcodeAlert}</span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickCreateBarcode(unknownBarcodeAlert);
+                    setQuickCreateForm({ name: '', costPrice: '', sellingPrice: '' });
+                  }}
+                  className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {tr('إنشاء هذا المنتج وإضافته للفاتورة', 'Créer cet article (stock 0)', 'Create product now')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUnknownBarcodeAlert('')}
+                  className="p-1.5 rounded-lg text-red-500 hover:bg-red-100 dark:hover:bg-red-500/20"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Audited Line Items Table */}
+        <div className="flex-1 min-h-0 bg-white dark:bg-slate-800 rounded-2xl border border-slate-200 dark:border-slate-700 flex flex-col overflow-hidden shadow-xs">
+          <div className="flex-1 overflow-auto custom-scrollbar">
+            <table className="w-full text-start text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-900/70 sticky top-0 border-b border-slate-200 dark:border-slate-700 z-10 text-[11px] uppercase tracking-wider text-slate-500 font-black">
+                <tr>
+                  <th className="p-3 text-start">{tr('المنتج', 'Article', 'Product')}</th>
+                  <th className="p-3 text-center">{tr('الوحدة / الكرتون', 'Unité / Colis', 'Unit / Box')}</th>
+                  <th className="p-3 text-center">{tr('الكمية', 'Qté', 'Qty')}</th>
+                  <th className="p-3 text-end">{tr('س. الشراء (المخزون)', 'P. Achat Stock', 'Stock Cost')}</th>
+                  <th className="p-3 text-center">{tr('س. الفاتورة', 'P. Facture', 'Facture Price')}</th>
+                  <th className="p-3 text-center">{tr('الفرق', 'Écart', 'Variance')}</th>
+                  <th className="p-3 text-center">{tr('سعر البيع / الهامش', 'P. Vente / Marge', 'Sell / Margin')}</th>
+                  <th className="p-3 text-end">{tr('المجموع', 'Total Ligne', 'Line Total')}</th>
+                  <th className="p-3 text-center">{tr('تحديث السعر', 'MAJ Prix', 'Apply')}</th>
+                  <th className="p-2 text-center" />
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-700/70">
+                {auditSummary.computedRows.map((row) => (
+                  <tr
+                    key={row.rowKey}
+                    className={`transition-colors ${
+                      row.isLoss
+                        ? 'bg-red-50/70 dark:bg-red-500/10'
+                        : row.unitDelta > 0.001
+                        ? 'bg-amber-50/50 dark:bg-amber-500/5'
+                        : 'hover:bg-slate-50 dark:hover:bg-slate-700/20'
+                    }`}
+                  >
+                    <td className="p-3 max-w-[200px]">
+                      <p className="font-bold text-slate-800 dark:text-white truncate text-xs">{row.productName}</p>
+                      <p className="text-[10px] font-mono text-slate-400">{row.barcode || '---'}</p>
+                    </td>
+
+                    {/* Unit vs Pack / Carton Mode */}
+                    <td className="p-2.5 text-center">
+                      <div className="inline-flex flex-col items-center gap-1">
+                        <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-700">
+                          <button
+                            type="button"
+                            onClick={() => toggleRowMode(row.rowKey, 'UNIT')}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-black transition-colors ${
+                              row.mode === 'UNIT'
+                                ? 'bg-brand-500 text-white'
+                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-white'
+                            }`}
+                          >
+                            {tr('وحدة', 'Unité', 'Unit')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => toggleRowMode(row.rowKey, 'PACK')}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-black flex items-center gap-0.5 transition-colors ${
+                              row.mode === 'PACK'
+                                ? 'bg-blue-600 text-white'
+                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-white'
+                            }`}
+                          >
+                            <Box className="w-2.5 h-2.5" />
+                            {tr('كرتون', 'Colis', 'Box')}
+                          </button>
+                        </div>
+                        {row.mode === 'PACK' && (
+                          <div className="flex items-center gap-1 text-[10px] font-mono font-bold text-blue-600 dark:text-blue-400">
+                            <span>×</span>
+                            <input
+                              data-scanner-guard="true"
+                              type="number"
+                              min="1"
+                              value={row.unitsPerPack}
+                              onChange={(e) =>
+                                updateFactureRow(row.rowKey, { unitsPerPack: Math.max(1, parseFloat(e.target.value) || 1) })
+                              }
+                              className="w-12 text-center py-0.5 rounded-md bg-blue-50 dark:bg-blue-500/15 border border-blue-300 dark:border-blue-500/30 font-black outline-none"
+                            />
+                            <span>= {row.totalUnits}u</span>
+                          </div>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Quantity */}
+                    <td className="p-2.5 text-center">
+                      <input
+                        data-scanner-guard="true"
+                        type="number"
+                        step="any"
+                        min="0.01"
+                        value={row.quantity}
+                        onFocus={(e) => e.target.select()}
+                        onChange={(e) => updateFactureRow(row.rowKey, { quantity: e.target.value })}
+                        className="w-16 text-center py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-black outline-none focus:border-brand-500"
+                      />
+                    </td>
+
+                    {/* Stock Cost Reference */}
+                    <td className="p-2.5 text-end font-mono">
+                      <span className="font-bold text-slate-600 dark:text-slate-300">
+                        {row.previousCostPrice} {currency}
+                      </span>
+                      <span className="block text-[10px] text-slate-400">
+                        {row.mode === 'PACK'
+                          ? `(${roundMoney(row.previousCostPrice * row.packSize)} / ${tr('كرتون', 'colis', 'box')})`
+                          : `/ ${tr('وحدة', 'unité', 'unit')}`}
+                      </span>
+                    </td>
+
+                    {/* Invoice Price Input */}
+                    <td className="p-2.5 text-center">
+                      <div className="inline-flex flex-col items-center">
+                        <input
+                          data-scanner-guard="true"
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={row.invoiceLinePrice}
+                          onFocus={(e) => e.target.select()}
+                          onChange={(e) => updateFactureRow(row.rowKey, { invoiceLinePrice: e.target.value })}
+                          className={`w-24 text-center py-1.5 rounded-xl border-2 font-mono font-black outline-none ${
+                            row.unitDelta > 0.001
+                              ? 'bg-amber-50 dark:bg-amber-500/15 border-amber-400 text-amber-800 dark:text-amber-300'
+                              : row.unitDelta < -0.001
+                              ? 'bg-blue-50 dark:bg-blue-500/15 border-blue-400 text-blue-700 dark:text-blue-300'
+                              : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 focus:border-brand-500'
+                          }`}
+                        />
+                        {row.mode === 'PACK' && (
+                          <span className="text-[10px] font-mono font-bold text-slate-500 mt-0.5">
+                            = {row.invoiceUnitCost} {currency}/u
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Price Variance Pill */}
+                    <td className="p-2.5 text-center font-mono">
+                      {Math.abs(row.unitDelta) <= 0.001 ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-[10px] font-black">
+                          ✓ OK
+                        </span>
+                      ) : row.unitDelta > 0 ? (
+                        <div className="inline-flex flex-col items-center">
+                          <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-red-100 dark:bg-red-500/20 text-red-600 dark:text-red-400 text-[10px] font-black">
+                            <TrendingUp className="w-3 h-3" />+{row.unitDelta}/u
+                          </span>
+                          <span className="text-[10px] text-red-500 font-bold">
+                            (+{row.lineDelta.toLocaleString()} {currency})
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="inline-flex flex-col items-center">
+                          <span className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-blue-100 dark:bg-blue-500/20 text-blue-600 dark:text-blue-400 text-[10px] font-black">
+                            <TrendingDown className="w-3 h-3" />
+                            {row.unitDelta}/u
+                          </span>
+                          <span className="text-[10px] text-blue-500 font-bold">
+                            ({row.lineDelta.toLocaleString()} {currency})
+                          </span>
+                        </div>
+                      )}
+                    </td>
+
+                    {/* Inline Selling Price + Margin Guardrail */}
+                    <td className="p-2.5 text-center">
+                      <div className="inline-flex flex-col items-center">
+                        <input
+                          data-scanner-guard="true"
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={row.newSellingPrice}
+                          onFocus={(e) => e.target.select()}
+                          onChange={(e) => updateFactureRow(row.rowKey, { newSellingPrice: e.target.value })}
+                          className={`w-24 text-center py-1.5 rounded-xl border-2 font-mono font-black outline-none ${
+                            row.isLoss
+                              ? 'bg-red-50 dark:bg-red-500/20 border-red-500 text-red-700 dark:text-red-300'
+                              : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-brand-600 dark:text-brand-400 focus:border-brand-500'
+                          }`}
+                        />
+                        <span
+                          className={`text-[10px] font-black mt-0.5 ${
+                            row.isLoss
+                              ? 'text-red-600 dark:text-red-400'
+                              : row.marginPct < 10
+                              ? 'text-amber-600 dark:text-amber-400'
+                              : 'text-emerald-600 dark:text-emerald-400'
+                          }`}
+                        >
+                          {row.isLoss
+                            ? tr('⚠ خسارة!', '⚠ Perte !', '⚠ Loss!')
+                            : `${tr('هامش', 'Marge', 'Margin')} +${row.marginPct}%`}
+                        </span>
+                      </div>
+                    </td>
+
+                    {/* Line Total */}
+                    <td className="p-3 text-end font-mono font-black text-slate-800 dark:text-white text-sm">
+                      {row.lineTotal.toLocaleString()} <span className="text-[10px] text-slate-400">{currency}</span>
+                    </td>
+
+                    {/* Apply Price Update Checkbox */}
+                    <td className="p-2.5 text-center">
+                      <input
+                        type="checkbox"
+                        checked={row.applyPriceUpdate}
+                        disabled={!row.priceActuallyChanged}
+                        onChange={(e) =>
+                          updateFactureRow(row.rowKey, {
+                            applyPriceUpdate: e.target.checked,
+                            userToggledApply: true,
+                          })
+                        }
+                        title={tr('تحديث سعر الشراء والبيع لهذا المنتج', 'Mettre à jour les prix de cet article', 'Apply price update')}
+                        className="w-4 h-4 accent-brand-500 cursor-pointer disabled:opacity-30"
+                      />
+                    </td>
+
+                    <td className="p-2 text-center">
+                      <button
+                        type="button"
+                        onClick={() => removeFactureRow(row.rowKey)}
+                        className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+
+                {auditSummary.computedRows.length === 0 && (
+                  <tr>
+                    <td colSpan={10} className="p-12 text-center text-slate-400">
+                      <Barcode className="w-12 h-12 mx-auto mb-2 opacity-30" />
+                      <p className="font-bold text-sm">
+                        {tr(
+                          'امسح باركود أول سلعة من الفاتورة الورقية للبدء في التدقيق',
+                          'Scannez le premier article de la facture papier pour commencer l’audit',
+                          'Scan the first item from the paper facture to begin auditing'
+                        )}
+                      </p>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Sticky Reconciliation Footer */}
+          <div className="p-4 bg-slate-50 dark:bg-slate-900/90 border-t border-slate-200 dark:border-slate-700 shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-4">
+                <div>
+                  <span className="block text-[10px] font-black uppercase text-slate-400">
+                    {tr('إجمالي الفاتورة الورقية', 'Total Papier', 'Paper Total')}
+                  </span>
+                  <span className="text-lg font-black font-mono text-slate-800 dark:text-white">
+                    {auditSummary.parsedPaper !== null ? `${auditSummary.parsedPaper.toLocaleString()} ${currency}` : '---'}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[10px] font-black uppercase text-slate-400">
+                    {tr('مجموع السلع الممسوحة', 'Somme Scannée', 'Scanned Lines Total')}
+                  </span>
+                  <span className="text-lg font-black font-mono text-brand-600 dark:text-brand-400">
+                    {auditSummary.linesSubtotal.toLocaleString()} {currency}
+                  </span>
+                </div>
+
+                <div>
+                  <span className="block text-[10px] font-black uppercase text-slate-400">
+                    {tr('بتسعيرة المخزون السابقة', 'Base Anciens Prix', 'Old Stock Cost Basis')}
+                  </span>
+                  <span className="text-sm font-bold font-mono text-slate-500">
+                    {auditSummary.stockBaselineSubtotal.toLocaleString()} {currency}
+                    {Math.abs(auditSummary.costDrift) > 0.001 && (
+                      <span className={auditSummary.costDrift > 0 ? ' text-red-500 ms-1' : ' text-blue-500 ms-1'}>
+                        ({auditSummary.costDrift > 0 ? '+' : ''}
+                        {auditSummary.costDrift.toLocaleString()})
+                      </span>
+                    )}
+                  </span>
+                </div>
+
+                {/* Live Reconciliation Status Badge */}
+                {auditSummary.paperVariance !== null && (
+                  <div
+                    className={`px-3.5 py-2 rounded-2xl border font-black text-xs flex items-center gap-2 ${
+                      Math.abs(auditSummary.paperVariance) <= 0.01
+                        ? 'bg-emerald-50 dark:bg-emerald-500/15 border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-red-50 dark:bg-red-500/15 border-red-300 dark:border-red-500/40 text-red-700 dark:text-red-300'
+                    }`}
+                  >
+                    {Math.abs(auditSummary.paperVariance) <= 0.01 ? (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" />
+                        {tr('مطابقة تامة (0 دج فرق)', 'Facture Exacte (0 DA écart)', 'Exact Match (0 variance)')}
+                      </>
+                    ) : (
+                      <>
+                        <AlertTriangle className="w-4 h-4" />
+                        {tr('فارق مكتشف:', 'Écart détecté :', 'Variance:')}{' '}
+                        <span className="font-mono">
+                          {auditSummary.paperVariance > 0 ? '+' : ''}
+                          {auditSummary.paperVariance.toLocaleString()} {currency}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {auditSummary.lossMarginCount > 0 && (
+                  <div className="px-3 py-2 rounded-2xl bg-red-600 text-white text-xs font-black flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4" />
+                    {auditSummary.lossMarginCount}{' '}
+                    {tr('منتج بسعر بيع أقل من الشراء!', 'article(s) vendu(s) à perte !', 'item(s) at negative margin!')}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {editingFactureId && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleDeletePurchase({
+                        id: editingFactureId,
+                        invoiceNumber,
+                        totalAmount: auditSummary.netPaperTotal ?? auditSummary.netLinesTotal,
+                        status: paidStatus,
+                        supplierId: parseInt(factureSupplierId, 10),
+                      })
+                    }
+                    className="px-4 py-3 rounded-xl font-bold bg-red-50 dark:bg-red-500/15 hover:bg-red-100 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/30 text-sm flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    {t('delete')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingFactureId(null);
+                    setFactureMode(false);
+                  }}
+                  className="px-4 py-3 rounded-xl font-bold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-sm"
+                >
+                  {t('cancel')}
+                </button>
+                <button
+                  type="button"
+                  disabled={savingFacture}
+                  onClick={handleSaveFacture}
+                  className="px-5 py-3 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white font-black text-sm shadow-lg shadow-brand-500/20 flex items-center gap-2 active:scale-95 transition-all"
+                >
+                  <CheckCircle2 className="w-5 h-5" />
+                  {editingFactureId
+                    ? auditSummary.pricesToUpdateCount > 0
+                      ? tr(
+                          `حفظ التعديلات وتحديث (${auditSummary.pricesToUpdateCount}) سعر`,
+                          `Enregistrer modifications & Maj ${auditSummary.pricesToUpdateCount} Prix`,
+                          `Save Changes & Update ${auditSummary.pricesToUpdateCount} Price(s)`
+                        )
+                      : tr('حفظ تعديلات الفاتورة', 'Enregistrer les modifications', 'Save Facture Changes')
+                    : auditSummary.pricesToUpdateCount > 0
+                    ? tr(
+                        `حفظ الفاتورة وتحديث أسعار (${auditSummary.pricesToUpdateCount})`,
+                        `Enregistrer BL & Maj ${auditSummary.pricesToUpdateCount} Prix`,
+                        `Save Facture & Update ${auditSummary.pricesToUpdateCount} Price(s)`
+                      )
+                    : tr('حفظ الفاتورة في السجل', 'Enregistrer la Facture', 'Save Facture')}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 1-Click Quick-Create Product Mini-Modal (stock=0) */}
+        <Modal
+          isOpen={!!quickCreateBarcode}
+          onClose={() => setQuickCreateBarcode(null)}
+          title={tr('إنشاء منتج جديد من الفاتورة', 'Créer un article depuis la facture', 'Quick-Create Product')}
+          size="sm"
+        >
+          <form onSubmit={handleQuickCreateProduct} className="space-y-3.5">
+            <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 font-mono text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center justify-between">
+              <span>{t('barcode')}</span>
+              <span className="text-brand-600 dark:text-brand-400">{quickCreateBarcode}</span>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-500 mb-1">{t('product_name')} *</label>
+              <input
+                required
+                autoFocus
+                type="text"
+                value={quickCreateForm.name}
+                onChange={(e) => setQuickCreateForm((f) => ({ ...f, name: e.target.value }))}
+                placeholder={tr('اسم المنتج...', 'Nom de l’article...', 'Product name...')}
+                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-sm font-bold outline-none focus:border-brand-500"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-500 mb-1">
+                  {t('buying_price')} ({currency}) *
+                </label>
+                <input
+                  required
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={quickCreateForm.costPrice}
+                  onChange={(e) => setQuickCreateForm((f) => ({ ...f, costPrice: e.target.value }))}
+                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-sm font-mono font-bold outline-none focus:border-brand-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 mb-1">
+                  {t('selling_price')} ({currency}) *
+                </label>
+                <input
+                  required
+                  type="number"
+                  step="any"
+                  min="0"
+                  value={quickCreateForm.sellingPrice}
+                  onChange={(e) => setQuickCreateForm((f) => ({ ...f, sellingPrice: e.target.value }))}
+                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-sm font-mono font-bold outline-none focus:border-brand-500"
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-amber-600 dark:text-amber-400 font-bold">
+              {tr(
+                'سيتم إنشاء المنتج بكمية مخزون 0 — يمكنك ضبط الكمية من تبويب المخزون.',
+                'L’article sera créé avec un stock de 0 (ajustable depuis l’onglet Stock).',
+                'Product will be created with stock = 0 (update quantity from Inventory).'
+              )}
+            </p>
+            <button
+              type="submit"
+              disabled={quickCreateSaving}
+              className="w-full bg-brand-500 hover:bg-brand-600 text-white font-black py-3 rounded-xl shadow-md active:scale-95 transition-all"
+            >
+              {tr('إنشاء وإضافة للفاتورة', 'Créer & Ajouter à la facture', 'Create & Add to Facture')}
+            </button>
+          </form>
+        </Modal>
+
+        {/* Quick-Create Supplier Modal inside Facture mode */}
+        <Modal
+          isOpen={showAddSupplier}
+          onClose={() => setShowAddSupplier(false)}
+          title={t('new_supplier')}
+          size="sm"
+        >
+          <form onSubmit={handleAddSupplier} className="space-y-4">
+            <input
+              required
+              autoFocus
+              type="text"
+              placeholder={tr('اسم المورد / الموزع', 'Nom du fournisseur / grossiste', 'Supplier Name')}
+              className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 outline-none focus:border-brand-500 font-bold"
+              value={newSupplier.name}
+              onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
+            />
+            <input
+              type="text"
+              placeholder={tr('رقم الهاتف (اختياري)', 'Téléphone (optionnel)', 'Phone (optional)')}
+              className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3.5 outline-none focus:border-brand-500"
+              value={newSupplier.phone}
+              onChange={(e) => setNewSupplier({ ...newSupplier, phone: e.target.value })}
+            />
+            <button
+              type="submit"
+              className="w-full bg-brand-500 hover:bg-brand-600 text-white font-black py-3.5 rounded-xl shadow-lg"
+            >
+              {t('save')}
+            </button>
+          </form>
+        </Modal>
+
+        <ConfirmDialog
+          isOpen={dialogConfig.isOpen}
+          onClose={() => setDialogConfig({ ...dialogConfig, isOpen: false })}
+          onConfirm={dialogConfig.onConfirm}
+          title={dialogConfig.title}
+          message={dialogConfig.message}
+          type={dialogConfig.type}
+        />
+      </div>
+    );
+  }
+
+  // --- DEFAULT SUPPLIERS LIST & FACTURE HISTORY VIEW ---
   return (
     <div className="flex flex-col h-full bg-slate-50 dark:bg-slate-900 p-6 relative overflow-hidden">
-      <div className="flex justify-between items-center mb-6">
+      <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
         <div>
           <h1 className="text-2xl font-bold text-slate-800 dark:text-white flex items-center gap-2">
             <Truck className="w-6 h-6 text-brand-500" />
@@ -229,19 +1543,30 @@ export default function SuppliersView() {
           </h1>
           <p className="text-slate-500 dark:text-slate-400">
             {tr(
-              'إدارة الموردين وتسجيل فواتير المشتريات (Bons de Livraison)',
-              'Gestion des fournisseurs et bons de livraison (BL)',
-              'Manage suppliers and purchase invoices (Bons de Livraison)'
+              'إدارة الموردين، مراجعة وتدقيق فواتير الشراء، وكشف تغيرات الأسعار',
+              'Gestion des fournisseurs, audit des factures / BL et détection des écarts de prix',
+              'Manage suppliers, audit purchase factures, and detect wholesale price changes'
             )}
           </p>
         </div>
-        <button
-          onClick={() => setShowAddSupplier(true)}
-          className="bg-brand-500 hover:bg-brand-600 text-white px-4 py-2 rounded-xl font-medium shadow-md transition-colors flex items-center gap-2"
-        >
-          <Plus className="w-5 h-5" />
-          {t('new_supplier')}
-        </button>
+        <div className="flex items-center gap-2.5">
+          <button
+            type="button"
+            onClick={() => openNewFactureWorkspace()}
+            className="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2.5 rounded-xl font-bold shadow-md transition-colors flex items-center gap-2"
+          >
+            <FileText className="w-5 h-5" />
+            {tr('تدقيق فاتورة جديدة', 'Nouvelle Facture / Audit', 'New Facture Audit')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowAddSupplier(true)}
+            className="bg-brand-500 hover:bg-brand-600 text-white px-4 py-2.5 rounded-xl font-bold shadow-md transition-colors flex items-center gap-2"
+          >
+            <Plus className="w-5 h-5" />
+            {t('new_supplier')}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 flex-1 min-h-0">
@@ -260,7 +1585,7 @@ export default function SuppliersView() {
             </div>
           </div>
 
-          <div className="flex-1 overflow-auto p-2 space-y-2">
+          <div className="flex-1 overflow-auto p-2 space-y-2 custom-scrollbar">
             {filtered.map((supplier) => (
               <div
                 key={supplier.id}
@@ -278,7 +1603,7 @@ export default function SuppliersView() {
                 <div className="text-end">
                   <p className="text-sm text-slate-500 mb-1">{t('unpaid_purchases')}</p>
                   <p className={`font-bold text-lg ${supplier.totalUnpaid > 0 ? 'text-red-500' : 'text-green-500 dark:text-green-400'}`}>
-                    {supplier.totalUnpaid} {currency}
+                    {supplier.totalUnpaid.toLocaleString()} {currency}
                   </p>
                 </div>
               </div>
@@ -291,7 +1616,7 @@ export default function SuppliersView() {
           </div>
         </div>
 
-        {/* Selected Supplier Panel */}
+        {/* Selected Supplier Panel & Saved Facture History */}
         <div className="lg:col-span-7 bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 p-4 flex flex-col overflow-hidden">
           {selectedSupplier ? (
             <>
@@ -303,6 +1628,7 @@ export default function SuppliersView() {
                   <div className="flex justify-between items-center">
                     <h2 className="text-lg font-bold text-slate-800 dark:text-white truncate">{selectedSupplier.name}</h2>
                     <button
+                      type="button"
                       onClick={handleDeleteSupplier}
                       className="p-1.5 text-red-300 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
                     >
@@ -312,7 +1638,7 @@ export default function SuppliersView() {
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('unpaid_purchases')}:</span>
                     <span className="text-red-500 font-black text-xl">
-                      {selectedSupplier.totalUnpaid} <span className="text-xs">{currency}</span>
+                      {selectedSupplier.totalUnpaid.toLocaleString()} <span className="text-xs">{currency}</span>
                     </span>
                   </div>
                 </div>
@@ -320,79 +1646,121 @@ export default function SuppliersView() {
 
               <div className="grid grid-cols-2 gap-2 mb-4 shrink-0">
                 <button
-                  onClick={() => {
-                    const randomBL = 'BL-' + Math.random().toString(36).substring(2, 8).toUpperCase();
-                    setInvoiceNumber(randomBL);
-                    setShowPurchaseModal(true);
-                  }}
+                  type="button"
+                  onClick={() => openNewFactureWorkspace(selectedSupplier)}
                   className="bg-brand-500 hover:bg-brand-600 text-white rounded-xl py-3 px-2 font-bold flex flex-col justify-center items-center gap-1 shadow-sm transition-all active:scale-[0.98]"
                 >
                   <PackagePlus className="w-5 h-5" />
-                  <span className="text-[11px] text-center leading-tight">{t('new_purchase')}</span>
+                  <span className="text-xs text-center leading-tight">
+                    {tr('فاتورة جديدة / تدقيق أسعار', 'Nouvelle Facture / Audit Prix', 'New Facture / Price Audit')}
+                  </span>
                 </button>
                 <button
+                  type="button"
                   onClick={() => setShowVersementModal(true)}
                   className="bg-green-500 hover:bg-green-600 text-white rounded-xl py-3 px-2 font-bold flex flex-col justify-center items-center gap-1 shadow-sm transition-all active:scale-[0.98]"
                 >
                   <HandCoins className="w-5 h-5" />
-                  <span className="text-[11px] text-center leading-tight">{t('payment_to_supplier')}</span>
+                  <span className="text-xs text-center leading-tight">{t('payment_to_supplier')}</span>
                 </button>
               </div>
 
               <div className="flex-1 flex flex-col min-h-0">
                 <h4 className="text-xs font-bold text-slate-500 dark:text-slate-400 mb-2 uppercase tracking-widest">
-                  {tr('سجل المعاملات', 'Historique des achats', 'Transaction History')}
+                  {tr('سجل الفواتير والمدفوعات', 'Historique des Factures & Versements', 'Facture & Payment History')}
                 </h4>
                 <div className="flex-1 overflow-y-auto space-y-2 custom-scrollbar pe-1">
-                  {selectedSupplier.purchases?.map((p) => (
-                    <div key={p.id} className="flex justify-between items-center text-sm border-b border-slate-100 dark:border-slate-700 pb-2">
-                      {p.status === 'PAYMENT' ? (
-                        <span className="text-green-500 font-bold">
-                          {tr('تسديد دفعة (Versement)', 'Versement fournisseur', 'Versement Payment')}
-                        </span>
-                      ) : (
-                        <div>
-                          <span className="text-slate-800 dark:text-white font-bold">
-                            {tr(
-                              `فاتورة بقيمة ${p.totalAmount} دج`,
-                              `Facture : ${p.totalAmount} DA`,
-                              `Invoice: ${p.totalAmount} DZD`
-                            )}
-                          </span>
-                          {p.invoiceNumber && <div className="text-xs text-brand-500 font-mono mt-0.5">BL: {p.invoiceNumber}</div>}
-                          <div className="flex gap-2 text-xs mt-1">
-                            {p.status === 'PAID' && (
-                              <span className="text-green-500">{tr('مدفوعة كلياً', 'Payée', 'Fully Paid')}</span>
-                            )}
-                            {p.status === 'UNPAID' && (
-                              <span className="text-red-500">{tr('غير مدفوعة (كريدي)', 'Impayée (Crédit)', 'Unpaid (Credit)')}</span>
-                            )}
-                            {p.status === 'PARTIAL' && (
-                              <span className="text-orange-500">
-                                {tr(
-                                  `مدفوع جزئياً: ${p.paidAmount} دج`,
-                                  `Partiel : ${p.paidAmount} DA`,
-                                  `Partial: ${p.paidAmount} DZD`
-                                )}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      <span className="text-slate-400 text-xs text-end">
+                  {selectedSupplier.purchases?.map((p) => {
+                    const hasItems = Array.isArray(p.items) && p.items.length > 0;
+                    return (
+                      <div
+                        key={p.id}
+                        onClick={() => hasItems && setViewingPurchase(p)}
+                        className={`flex justify-between items-center text-sm border rounded-xl p-3 transition-colors ${
+                          hasItems
+                            ? 'border-slate-200 dark:border-slate-700 hover:border-brand-500 cursor-pointer bg-slate-50/50 dark:bg-slate-900/40'
+                            : 'border-slate-100 dark:border-slate-700/60'
+                        }`}
+                      >
                         {p.status === 'PAYMENT' ? (
-                          <span className="text-green-500 ms-3 font-bold">
-                            {p.paidAmount} {currency}
+                          <span className="text-green-500 font-bold">
+                            {tr('تسديد دفعة (Versement)', 'Versement fournisseur', 'Versement Payment')}
                           </span>
                         ) : (
-                          <span className="ms-2">{new Date(p.createdAt).toLocaleDateString(locale)}</span>
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-slate-800 dark:text-white font-bold">
+                                {tr(
+                                  `فاتورة بقيمة ${Number(p.totalAmount).toLocaleString()} دج`,
+                                  `Facture : ${Number(p.totalAmount).toLocaleString()} DA`,
+                                  `Facture: ${Number(p.totalAmount).toLocaleString()} DZD`
+                                )}
+                              </span>
+                              {hasItems && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10px] font-black">
+                                  <Eye className="w-3 h-3" />
+                                  {p.items.length} {tr('منتج', 'art.', 'items')}
+                                </span>
+                              )}
+                            </div>
+                            {p.invoiceNumber && <div className="text-xs text-brand-500 font-mono mt-0.5">BL: {p.invoiceNumber}</div>}
+                            <div className="flex gap-2 text-xs mt-1">
+                              {p.status === 'PAID' && (
+                                <span className="text-green-500 font-semibold">{tr('مدفوعة كلياً', 'Payée', 'Fully Paid')}</span>
+                              )}
+                              {p.status === 'UNPAID' && (
+                                <span className="text-red-500 font-semibold">{tr('غير مدفوعة (كريدي)', 'Impayée (Crédit)', 'Unpaid (Credit)')}</span>
+                              )}
+                              {p.status === 'PARTIAL' && (
+                                <span className="text-orange-500 font-semibold">
+                                  {tr(
+                                    `مدفوع جزئياً: ${p.paidAmount} دج`,
+                                    `Partiel : ${p.paidAmount} DA`,
+                                    `Partial: ${p.paidAmount} DZD`
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          </div>
                         )}
-                      </span>
-                    </div>
-                  ))}
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-slate-400 text-xs text-end">
+                            {p.status === 'PAYMENT' ? (
+                              <span className="text-green-500 font-bold">
+                                {Number(p.paidAmount).toLocaleString()} {currency}
+                              </span>
+                            ) : (
+                              <span>{new Date(p.createdAt).toLocaleDateString(locale)}</span>
+                            )}
+                          </span>
+                          {p.status !== 'PAYMENT' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openEditFactureWorkspace(p);
+                              }}
+                              title={tr('تعديل الفاتورة', 'Modifier la facture', 'Modify facture')}
+                              className="p-1.5 rounded-lg text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/15 transition-colors"
+                            >
+                              <Pencil className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={(e) => handleDeletePurchase(p, e)}
+                            title={t('delete')}
+                            className="p-1.5 rounded-lg text-red-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/15 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
                   {(!selectedSupplier.purchases || selectedSupplier.purchases.length === 0) && (
-                    <p className="text-slate-400 text-xs text-center">
+                    <p className="text-slate-400 text-xs text-center py-6">
                       {tr('لا توجد عمليات شراء مع هذا المورد', 'Aucun achat enregistré', 'No purchase history')}
                     </p>
                   )}
@@ -404,15 +1772,151 @@ export default function SuppliersView() {
               <Truck className="w-16 h-16 opacity-30" />
               <p>
                 {tr(
-                  'يرجى اختيار مورد من القائمة لعرض السجل وإضافة فاتورة شراء.',
-                  'Sélectionnez un fournisseur dans la liste pour consulter ses BL et versements.',
-                  'Please select a supplier from the list to view history and add purchases.'
+                  'يرجى اختيار مورد من القائمة لعرض سجل الفواتير أو بدء تدقيق فاتورة جديدة.',
+                  'Sélectionnez un fournisseur pour consulter ses factures ou lancer un audit.',
+                  'Select a supplier to view facture history or start a new price audit.'
                 )}
               </p>
             </div>
           )}
         </div>
       </div>
+
+      {/* Saved Facture Audit History Detail Modal (with Modify & Delete footer actions) */}
+      <Modal
+        isOpen={!!viewingPurchase}
+        onClose={() => setViewingPurchase(null)}
+        size="2xl"
+        title={
+          viewingPurchase
+            ? `${tr('تفاصيل الفاتورة', 'Détail Facture / BL', 'Facture Details')} — ${viewingPurchase.invoiceNumber || '#' + viewingPurchase.id}`
+            : ''
+        }
+        footer={
+          viewingPurchase && (
+            <div className="w-full flex flex-wrap items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => handleDeletePurchase(viewingPurchase)}
+                className="px-4 py-2.5 rounded-xl bg-red-50 dark:bg-red-500/15 hover:bg-red-100 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-500/30 font-black text-sm flex items-center gap-2 transition-colors"
+              >
+                <Trash2 className="w-4 h-4" />
+                {tr('حذف الفاتورة', 'Supprimer la facture', 'Delete Facture')}
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setViewingPurchase(null)}
+                  className="px-4 py-2.5 rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold text-sm"
+                >
+                  {tr('إغلاق', 'Fermer', 'Close')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openEditFactureWorkspace(viewingPurchase)}
+                  className="px-5 py-2.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white font-black text-sm shadow-md flex items-center gap-2 active:scale-95 transition-all"
+                >
+                  <Pencil className="w-4 h-4" />
+                  {tr('تعديل الفاتورة (العودة للجدول)', 'Modifier la facture', 'Modify Facture')}
+                </button>
+              </div>
+            </div>
+          )
+        }
+      >
+        {viewingPurchase && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                <span className="text-[10px] font-black uppercase text-slate-400">{tr('المبلغ الصافي', 'Total Net', 'Net Total')}</span>
+                <p className="text-lg font-black font-mono text-slate-800 dark:text-white">
+                  {Number(viewingPurchase.totalAmount).toLocaleString()} {currency}
+                </p>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                <span className="text-[10px] font-black uppercase text-slate-400">{tr('إجمالي الورقة', 'Total Papier', 'Paper Total')}</span>
+                <p className="text-lg font-black font-mono text-blue-600 dark:text-blue-400">
+                  {viewingPurchase.paperTotal !== null && viewingPurchase.paperTotal !== undefined
+                    ? `${Number(viewingPurchase.paperTotal).toLocaleString()} ${currency}`
+                    : '---'}
+                </p>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                <span className="text-[10px] font-black uppercase text-slate-400">{tr('المدفوع', 'Payé', 'Paid')}</span>
+                <p className="text-lg font-black font-mono text-emerald-600 dark:text-emerald-400">
+                  {Number(viewingPurchase.paidAmount).toLocaleString()} {currency}
+                </p>
+              </div>
+              <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                <span className="text-[10px] font-black uppercase text-slate-400">{tr('التاريخ', 'Date', 'Date')}</span>
+                <p className="text-sm font-bold text-slate-700 dark:text-slate-200 mt-1">
+                  {new Date(viewingPurchase.createdAt).toLocaleString(locale)}
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+              <table className="w-full text-start text-xs">
+                <thead className="bg-slate-50 dark:bg-slate-900/70 text-[10px] uppercase text-slate-500 font-black border-b border-slate-200 dark:border-slate-700">
+                  <tr>
+                    <th className="p-3 text-start">{tr('المنتج', 'Article', 'Product')}</th>
+                    <th className="p-3 text-center">{tr('الكمية', 'Qté / Colis', 'Qty')}</th>
+                    <th className="p-3 text-end">{tr('س. السابق', 'Ancien Coût', 'Old Cost')}</th>
+                    <th className="p-3 text-end">{tr('س. الفاتورة', 'Coût Facture', 'Facture Cost')}</th>
+                    <th className="p-3 text-center">{tr('الفارق', 'Écart', 'Variance')}</th>
+                    <th className="p-3 text-end">{tr('س. البيع', 'P. Vente', 'Sell Price')}</th>
+                    <th className="p-3 text-end">{tr('المجموع', 'Total', 'Line Total')}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-700/70">
+                  {(viewingPurchase.items || []).map((item) => (
+                    <tr key={item.id}>
+                      <td className="p-3">
+                        <p className="font-bold text-slate-800 dark:text-white">{item.productName}</p>
+                        <p className="text-[10px] font-mono text-slate-400">
+                          {item.barcode || '---'}
+                          {item.pricesApplied && (
+                            <span className="ms-2 px-1.5 py-0.5 rounded bg-brand-500/15 text-brand-600 dark:text-brand-400 font-sans font-bold">
+                              ✓ {tr('تم تحديث السعر', 'Prix MAJ', 'Price Updated')}
+                            </span>
+                          )}
+                        </p>
+                      </td>
+                      <td className="p-3 text-center font-mono font-bold">
+                        {item.mode === 'PACK'
+                          ? `${item.quantity} × ${item.unitsPerPack} (${item.totalUnits}u)`
+                          : `${item.quantity} u`}
+                      </td>
+                      <td className="p-3 text-end font-mono text-slate-500">
+                        {item.previousCostPrice} {currency}
+                      </td>
+                      <td className="p-3 text-end font-mono font-bold text-slate-800 dark:text-white">
+                        {item.invoiceUnitCost} {currency}/u
+                      </td>
+                      <td className="p-3 text-center font-mono font-black">
+                        {Math.abs(item.priceVariance) <= 0.01 ? (
+                          <span className="text-emerald-500">✓ 0</span>
+                        ) : (
+                          <span className={item.priceVariance > 0 ? 'text-red-500' : 'text-blue-500'}>
+                            {item.priceVariance > 0 ? '+' : ''}
+                            {Number(item.priceVariance).toLocaleString()} {currency}
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-3 text-end font-mono text-brand-600 dark:text-brand-400 font-bold">
+                        {item.newSellingPrice !== null ? `${item.newSellingPrice} ${currency}` : '---'}
+                      </td>
+                      <td className="p-3 text-end font-mono font-black">
+                        {Number(item.lineTotal).toLocaleString()} {currency}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* Versement Modal */}
       <Modal
@@ -422,6 +1926,7 @@ export default function SuppliersView() {
         size="sm"
         footer={
           <button
+            type="button"
             onClick={handleSubmitVersement}
             className="w-full bg-green-500 hover:bg-green-600 text-white font-bold py-4 rounded-xl shadow-lg transition-all active:scale-95 flex justify-center items-center gap-2"
           >
@@ -450,6 +1955,7 @@ export default function SuppliersView() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') handleSubmitVersement();
               }}
+              placeholder="0"
             />
           </div>
         </div>
@@ -461,134 +1967,30 @@ export default function SuppliersView() {
         onClose={() => setShowAddSupplier(false)}
         title={t('new_supplier')}
         size="sm"
-        footer={
+      >
+        <form onSubmit={handleAddSupplier} className="space-y-4">
+          <input
+            required
+            autoFocus
+            type="text"
+            placeholder={tr('اسم المورد / الموزع', 'Nom du fournisseur / grossiste', 'Supplier Name')}
+            className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 outline-none focus:border-brand-500 font-bold"
+            value={newSupplier.name}
+            onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
+          />
+          <input
+            type="text"
+            placeholder={tr('رقم الهاتف (اختياري)', 'Téléphone (optionnel)', 'Phone (optional)')}
+            className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 outline-none focus:border-brand-500"
+            value={newSupplier.phone}
+            onChange={(e) => setNewSupplier({ ...newSupplier, phone: e.target.value })}
+          />
           <button
-            onClick={handleAddSupplier}
-            className="w-full bg-brand-500 hover:bg-brand-600 text-white font-bold py-3 rounded-xl shadow-lg active:scale-95 transition-all"
+            type="submit"
+            className="w-full bg-brand-500 hover:bg-brand-600 text-white font-black py-4 rounded-2xl shadow-lg active:scale-95 transition-all"
           >
             {t('save')}
           </button>
-        }
-      >
-        <form onSubmit={handleAddSupplier} className="space-y-4">
-          <div>
-            <label className="text-xs font-bold text-slate-500 mb-1 block uppercase tracking-wider">{t('supplier_name')}</label>
-            <input
-              required
-              type="text"
-              placeholder={t('supplier_name')}
-              className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-3 outline-none focus:border-brand-500 font-medium"
-              value={newSupplier.name}
-              onChange={(e) => setNewSupplier({ ...newSupplier, name: e.target.value })}
-            />
-          </div>
-          <div>
-            <label className="text-xs font-bold text-slate-500 mb-1 block uppercase tracking-wider">{t('phone')}</label>
-            <input
-              type="text"
-              placeholder={t('phone')}
-              className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-3 outline-none focus:border-brand-500"
-              value={newSupplier.phone}
-              onChange={(e) => setNewSupplier({ ...newSupplier, phone: e.target.value })}
-            />
-          </div>
-        </form>
-      </Modal>
-
-      {/* Purchase Modal */}
-      <Modal
-        isOpen={showPurchaseModal}
-        onClose={() => setShowPurchaseModal(false)}
-        title={tr('تسجيل فاتورة شراء', 'Nouvelle facture d’achat (BL)', 'New Purchase Invoice')}
-        size="md"
-        footer={
-          <button
-            onClick={handleAddPurchase}
-            className="w-full bg-brand-500 hover:bg-brand-600 text-white font-bold py-3 rounded-xl shadow-lg active:scale-95 transition-all"
-          >
-            {t('confirm')}
-          </button>
-        }
-      >
-        <form onSubmit={handleAddPurchase} className="space-y-4 text-start">
-          <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-              {tr('رقم الفاتورة (Bon de Livraison)', 'Numéro de facture (BL)', 'Invoice Number (BL)')}
-            </label>
-            <input
-              type="text"
-              className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-3 outline-none focus:border-brand-500 font-mono"
-              placeholder="BL-001"
-              value={invoiceNumber}
-              onChange={(e) => setInvoiceNumber(e.target.value)}
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-              {tr('مجموع الفاتورة الكلي', 'Montant total', 'Total Amount')} ({currency})
-            </label>
-            <input
-              required
-              type="number"
-              className="w-full text-center text-2xl font-bold bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-4 outline-none focus:border-brand-500"
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-            />
-          </div>
-
-          <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-              {tr('حالة الدفع', 'Statut du paiement', 'Payment Status')}
-            </label>
-            <div className="flex gap-2">
-              <label
-                className={`flex-1 text-center py-3 rounded-xl cursor-pointer border-2 font-bold text-sm transition-all ${
-                  paidStatus === 'PAID'
-                    ? 'bg-green-50/50 border-green-500 text-green-600 dark:bg-green-500/10 dark:text-green-400'
-                    : 'bg-white dark:bg-slate-800 border-slate-100 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-brand-300'
-                }`}
-              >
-                <input type="radio" value="PAID" checked={paidStatus === 'PAID'} onChange={() => setPaidStatus('PAID')} className="hidden" />
-                {tr('خالصة', 'Payée', 'Paid')}
-              </label>
-              <label
-                className={`flex-1 text-center py-3 rounded-xl cursor-pointer border-2 font-bold text-sm transition-all ${
-                  paidStatus === 'UNPAID'
-                    ? 'bg-red-50/50 border-red-500 text-red-600 dark:bg-red-500/10 dark:text-red-400'
-                    : 'bg-white dark:bg-slate-800 border-slate-100 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-brand-300'
-                }`}
-              >
-                <input type="radio" value="UNPAID" checked={paidStatus === 'UNPAID'} onChange={() => setPaidStatus('UNPAID')} className="hidden" />
-                {tr('كريدي', 'Crédit', 'Credit')}
-              </label>
-              <label
-                className={`flex-1 text-center py-3 rounded-xl cursor-pointer border-2 font-bold text-sm transition-all ${
-                  paidStatus === 'PARTIAL'
-                    ? 'bg-orange-50/50 border-orange-500 text-orange-600 dark:bg-orange-500/10 dark:text-orange-400'
-                    : 'bg-white dark:bg-slate-800 border-slate-100 dark:border-slate-700 text-slate-500 dark:text-slate-400 hover:border-brand-300'
-                }`}
-              >
-                <input type="radio" value="PARTIAL" checked={paidStatus === 'PARTIAL'} onChange={() => setPaidStatus('PARTIAL')} className="hidden" />
-                {tr('جزء', 'Partiel', 'Partial')}
-              </label>
-            </div>
-          </div>
-
-          {paidStatus === 'PARTIAL' && (
-            <div>
-              <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-                {tr('المبلغ المدفوع حالياً', 'Montant versé', 'Current Payment')} ({currency})
-              </label>
-              <input
-                required
-                type="number"
-                className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl p-3 outline-none focus:border-brand-500 font-bold"
-                value={paidAmount}
-                onChange={(e) => setPaidAmount(e.target.value)}
-              />
-            </div>
-          )}
         </form>
       </Modal>
 

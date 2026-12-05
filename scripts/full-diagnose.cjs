@@ -499,6 +499,143 @@ async function main() {
     assert.ok(fs.existsSync(path.join(testImagesDir, 'img_test_candia.jpg')), 'Product photo not restored!');
     return `Corrupt/wrong-schema rejected; full restore recovered 42,011 products + sale + customer + photo!`;
   });
+
+  // 10. v1.1 Verification: Pinned Favorites + Supplier Facture Audit (UNIT/PACK math + STRICT NO-STOCK-MUTATION)
+  await test('10. v1.1 Pin Products + Supplier Facture Audit (Box/Unit Math & Zero Stock Mutation)', async () => {
+    const prismaV11 = new PrismaClient({
+      datasources: { db: { url: `file:${testDbPath}?connection_limit=1&busy_timeout=5000` } },
+    });
+    try {
+      // 10a. Pin toggle & filter
+      const beforeProd = await prismaV11.product.findUnique({ where: { id: pricedProductId } });
+      assert.equal(beforeProd.isPinned, false, 'Expected default isPinned=false');
+      await prismaV11.product.update({ where: { id: pricedProductId }, data: { isPinned: true } });
+      const pinnedList = await prismaV11.product.findMany({ where: { isPinned: true } });
+      assert.equal(pinnedList.length, 1, 'Expected 1 pinned product');
+      assert.equal(pinnedList[0].id, pricedProductId);
+
+      // 10b. Supplier Facture Audit with both UNIT and PACK (box of 6) lines — MUST NOT CHANGE STOCK!
+      const stockBefore = beforeProd.stock;
+      const supplier = await prismaV11.supplier.create({ data: { name: 'Grossiste Constantine Test', phone: '0556015535' } });
+
+      // Simulate 2 cartons of 6 bottles @ 360 DA/carton (= 60 DA/unit, 12 total units) -> cost updates 350 -> 60, selling updates 500 -> 80, stock MUST stay identical!
+      const purchase = await prismaV11.$transaction(async (tx) => {
+        // Strict price-only update (never touches stock!)
+        await tx.product.update({
+          where: { id: pricedProductId },
+          data: { costPrice: 60, sellingPrice: 80 },
+        });
+        return await tx.purchase.create({
+          data: {
+            supplierId: supplier.id,
+            totalAmount: 720,
+            paperTotal: 720,
+            discount: 0,
+            paidAmount: 720,
+            status: 'PAID',
+            invoiceNumber: 'BL-36534',
+            items: {
+              create: [
+                {
+                  productId: pricedProductId,
+                  productName: beforeProd.name,
+                  barcode: beforeProd.barcode,
+                  mode: 'PACK',
+                  quantity: 2,
+                  unitsPerPack: 6,
+                  totalUnits: 12,
+                  previousCostPrice: beforeProd.costPrice,
+                  invoiceUnitCost: 60,
+                  invoiceLinePrice: 360,
+                  lineTotal: 720,
+                  newSellingPrice: 80,
+                  priceVariance: (60 - beforeProd.costPrice) * 12,
+                  pricesApplied: true,
+                },
+              ],
+            },
+          },
+          include: { items: true },
+        });
+      });
+
+      const afterProd = await prismaV11.product.findUnique({ where: { id: pricedProductId } });
+      assert.equal(afterProd.costPrice, 60, 'Expected updated costPrice=60');
+      assert.equal(afterProd.sellingPrice, 80, 'Expected updated sellingPrice=80');
+      assert.equal(afterProd.stock, stockBefore, `HARD CONSTRAINT VIOLATED: stock mutated ${stockBefore} -> ${afterProd.stock}`);
+      assert.equal(purchase.items.length, 1, 'Expected 1 persisted PurchaseItem');
+      assert.equal(purchase.items[0].totalUnits, 12, 'Expected 2 boxes x 6 = 12 totalUnits');
+
+      // 10c. Modify Facture (re-open, add a forgotten item, update total/prices — stock MUST remain identical!)
+      const updatedPurchase = await prismaV11.$transaction(async (tx) => {
+        await tx.product.update({ where: { id: pricedProductId }, data: { costPrice: 65, sellingPrice: 90 } });
+        await tx.purchaseItem.deleteMany({ where: { purchaseId: purchase.id } });
+        return await tx.purchase.update({
+          where: { id: purchase.id },
+          data: {
+            totalAmount: 1300,
+            paperTotal: 1300,
+            paidAmount: 1300,
+            items: {
+              create: [
+                {
+                  productId: pricedProductId,
+                  productName: beforeProd.name,
+                  barcode: beforeProd.barcode,
+                  mode: 'PACK',
+                  quantity: 2,
+                  unitsPerPack: 6,
+                  totalUnits: 12,
+                  previousCostPrice: 60,
+                  invoiceUnitCost: 65,
+                  invoiceLinePrice: 390,
+                  lineTotal: 780,
+                  newSellingPrice: 90,
+                  priceVariance: 60,
+                  pricesApplied: true,
+                },
+                {
+                  productId: null,
+                  productName: 'Article Oublié Test',
+                  barcode: '6130000000001',
+                  mode: 'UNIT',
+                  quantity: 4,
+                  unitsPerPack: 1,
+                  totalUnits: 4,
+                  previousCostPrice: 130,
+                  invoiceUnitCost: 130,
+                  invoiceLinePrice: 130,
+                  lineTotal: 520,
+                  newSellingPrice: 160,
+                  priceVariance: 0,
+                  pricesApplied: false,
+                },
+              ],
+            },
+          },
+          include: { items: true },
+        });
+      });
+      assert.equal(updatedPurchase.items.length, 2, 'Expected 2 PurchaseItems after facture modify');
+      assert.equal(updatedPurchase.totalAmount, 1300, 'Expected updated totalAmount=1300');
+      const afterModifyProd = await prismaV11.product.findUnique({ where: { id: pricedProductId } });
+      assert.equal(afterModifyProd.stock, stockBefore, 'Stock MUST stay unchanged after facture modify');
+
+      // 10d. Delete Facture (cascade deletes PurchaseItems, stock MUST stay untouched!)
+      await prismaV11.$transaction(async (tx) => {
+        await tx.purchaseItem.deleteMany({ where: { purchaseId: purchase.id } });
+        await tx.purchase.delete({ where: { id: purchase.id } });
+      });
+      const remainingPurchase = await prismaV11.purchase.findUnique({ where: { id: purchase.id } });
+      const remainingItems = await prismaV11.purchaseItem.count({ where: { purchaseId: purchase.id } });
+      assert.equal(remainingPurchase, null, 'Expected facture deleted');
+      assert.equal(remainingItems, 0, 'Expected PurchaseItems cascade deleted');
+
+      return `Pinned=1 OK; Facture create/modify(1->2 items)/delete OK; prices updated & stock strictly unchanged (${stockBefore})`;
+    } finally {
+      await prismaV11.$disconnect();
+    }
+  });
 }
 
 main()

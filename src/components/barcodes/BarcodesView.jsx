@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Barcode, Search, Printer, ChevronLeft, ChevronRight } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ReactBarcode from 'react-barcode';
 import ProductThumb from '../ui/ProductThumb';
 import { normalizeScannedBarcode } from '../../utils/barcode';
+import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 
 const PAGE_SIZE = 40;
 
@@ -18,6 +19,24 @@ export default function BarcodesView() {
   const [loading, setLoading] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState(null);
   const [copies, setCopies] = useState(1);
+
+  const searchInputRef = useRef(null);
+  const copiesInputRef = useRef(null);
+
+  const focusScanBar = useCallback((select = true) => {
+    setTimeout(() => {
+      const el = searchInputRef.current;
+      if (el) {
+        el.focus();
+        if (select) el.select();
+      }
+    }, 30);
+  }, []);
+
+  // Auto-focus search/scan input on mount
+  useEffect(() => {
+    focusScanBar(false);
+  }, [focusScanBar]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -51,13 +70,92 @@ export default function BarcodesView() {
     loadProducts();
   }, [loadProducts]);
 
-  const handlePrint = () => {
+  const handlePrint = useCallback(() => {
     if (selectedProduct) {
       window.dispatchEvent(
         new CustomEvent('trigger-barcode-print', {
           detail: { data: selectedProduct, copies },
         })
       );
+      focusScanBar(true);
+    }
+  }, [selectedProduct, copies, focusScanBar]);
+
+  const lookupScannedBarcode = useCallback(async (rawCode) => {
+    const code = normalizeScannedBarcode(rawCode, { minLengthForSearch: 1 });
+    if (!code || !window.electronAPI?.getProductByBarcode) return;
+    setSearchTerm(code);
+    setDebouncedSearch(code);
+    const exact = await window.electronAPI.getProductByBarcode(code);
+    if (exact && exact.barcode) {
+      setSelectedProduct(exact);
+      setTimeout(() => {
+        copiesInputRef.current?.focus();
+        copiesInputRef.current?.select();
+      }, 50);
+    }
+  }, []);
+
+  // Global HID barcode scanner listener + Layer-3 burst rescue on copies input
+  useBarcodeScanner({
+    enabled: true,
+    onScan: (code) => lookupScannedBarcode(code),
+    onBurstRescue: (code) => lookupScannedBarcode(code),
+  });
+
+  // Zero-mouse keyboard shortcuts on Barcodes tab (F4 focus, Up/Down select, Escape reset)
+  useEffect(() => {
+    const handleKeyDown = (e) => {
+      if (e.key === 'F4') {
+        e.preventDefault();
+        setSearchTerm('');
+        focusScanBar(false);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSearchTerm('');
+        focusScanBar(false);
+        return;
+      }
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && products.length > 0 && document.activeElement !== copiesInputRef.current) {
+        e.preventDefault();
+        const curIdx = selectedProduct ? products.findIndex((p) => p.id === selectedProduct.id) : -1;
+        const nextIdx =
+          e.key === 'ArrowDown'
+            ? (curIdx + 1) % products.length
+            : (curIdx <= 0 ? products.length - 1 : curIdx - 1);
+        setSelectedProduct(products[nextIdx]);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [products, selectedProduct, focusScanBar]);
+
+  const handleSearchKeyDown = async (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const raw = searchTerm.trim();
+    if (raw) {
+      const code = normalizeScannedBarcode(raw, { minLengthForSearch: 1 });
+      if (code && window.electronAPI?.getProductByBarcode) {
+        const exact = await window.electronAPI.getProductByBarcode(code);
+        if (exact && exact.barcode) {
+          setSelectedProduct(exact);
+          setTimeout(() => {
+            copiesInputRef.current?.focus();
+            copiesInputRef.current?.select();
+          }, 50);
+          return;
+        }
+      }
+    }
+    if (products.length > 0) {
+      setSelectedProduct(selectedProduct || products[0]);
+      setTimeout(() => {
+        copiesInputRef.current?.focus();
+        copiesInputRef.current?.select();
+      }, 50);
     }
   };
 
@@ -74,9 +172,9 @@ export default function BarcodesView() {
           </h1>
           <p className="text-slate-500 dark:text-slate-400 mt-1">
             {tr(
-              'طباعة ملصقات الباركود الحرارية (40×30 مم)',
-              'Impression d’étiquettes code-barres thermiques (40×30 mm)',
-              'Print thermal barcode labels (40×30mm)'
+              'طباعة ملصقات الباركود الحرارية (40×30 مم) — امسح الباركود واختر العدد واضغط Enter للطباعة',
+              'Impression d’étiquettes thermiques (40×30 mm) — scannez puis Entrée pour imprimer',
+              'Print thermal barcode labels (40×30mm) — scan then press Enter to print'
             )}
           </p>
         </div>
@@ -95,26 +193,32 @@ export default function BarcodesView() {
             <div className="relative">
               <Search className="w-5 h-5 absolute start-4 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
+                ref={searchInputRef}
                 type="text"
                 placeholder={t('search_product_barcode')}
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-12 pe-4 py-3 outline-none focus:border-brand-500"
+                onKeyDown={handleSearchKeyDown}
+                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-12 pe-12 py-3 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all"
               />
+              <kbd className="absolute end-3 top-1/2 -translate-y-1/2 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500">
+                F4
+              </kbd>
             </div>
           </div>
 
-          <div className="flex-1 overflow-y-auto p-2">
+          <div className="flex-1 overflow-y-auto p-2 custom-scrollbar">
             {loading ? (
               <div className="p-10 text-center text-slate-400 font-bold">{t('loading')}</div>
             ) : (
               products.map((product) => (
                 <button
                   key={product.id}
+                  type="button"
                   onClick={() => setSelectedProduct(product)}
                   className={`w-full flex items-center justify-between p-3.5 my-1 rounded-xl transition-all text-start ${
                     selectedProduct?.id === product.id
-                      ? 'bg-brand-50 dark:bg-brand-500/10 border border-brand-200 dark:border-brand-500/20'
+                      ? 'bg-brand-50 dark:bg-brand-500/15 border border-brand-500 ring-1 ring-brand-500/20'
                       : 'hover:bg-slate-50 dark:hover:bg-slate-800/80 border border-transparent cursor-pointer'
                   }`}
                 >
@@ -189,7 +293,7 @@ export default function BarcodesView() {
                 {/* Copies selector */}
                 <div className="w-full mt-6 pt-4 border-t border-slate-100 dark:border-slate-700">
                   <label className="block text-xs font-bold text-slate-500 mb-2">
-                    {tr('عدد الملصقات للطباعة', 'Nombre d’étiquettes', 'Number of copies')}
+                    {tr('عدد الملصقات للطباعة (Enter للطباعة)', 'Nombre d’étiquettes (Entrée pour imprimer)', 'Copies (Enter to print)')}
                   </label>
                   <div className="flex items-center gap-2">
                     {[1, 2, 5, 10].map((n) => (
@@ -207,11 +311,19 @@ export default function BarcodesView() {
                       </button>
                     ))}
                     <input
+                      ref={copiesInputRef}
+                      data-scanner-guard="true"
                       type="number"
                       min="1"
                       max="100"
                       value={copies}
                       onChange={(e) => setCopies(Math.max(1, Math.min(100, parseInt(e.target.value, 10) || 1)))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handlePrint();
+                        }
+                      }}
                       className="w-16 text-center py-2 rounded-xl text-xs font-black bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 outline-none focus:border-brand-500"
                     />
                   </div>
@@ -219,6 +331,7 @@ export default function BarcodesView() {
               </div>
 
               <button
+                type="button"
                 onClick={handlePrint}
                 className="bg-brand-600 hover:bg-brand-700 text-white p-4 rounded-2xl font-bold flex items-center justify-center gap-3 transition-colors shadow-lg"
               >
@@ -230,9 +343,9 @@ export default function BarcodesView() {
             <div className="bg-slate-100 dark:bg-slate-800/50 flex-1 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 flex items-center justify-center p-6 text-center">
               <p className="text-slate-400 font-bold">
                 {tr(
-                  'اختر منتجاً من القائمة لمعاينة وطباعة الباركود',
-                  'Sélectionnez un article pour prévisualiser et imprimer son code-barres',
-                  'Select a product to preview and print its barcode'
+                  'اختر منتجاً من القائمة أو امسح الباركود مباشرة للمعاينة والطباعة',
+                  'Sélectionnez un article ou scannez un code-barres pour imprimer',
+                  'Select a product or scan a barcode to preview and print'
                 )}
               </p>
             </div>

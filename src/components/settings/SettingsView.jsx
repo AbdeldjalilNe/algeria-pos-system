@@ -741,8 +741,8 @@ export default function SettingsView() {
                     type: 'success',
                     text: tr(
                       'تم تفعيل النسخة الدائمة بنجاح! تم إلغاء الحد الزمني نهائياً.',
-                      'Licence activée avec succès ! La limite de 50 heures est définitivement désactivée.',
-                      'Permanent license activated! The 50-hour limit is permanently disabled.'
+                      `Licence activée avec succès ! La limite de ${licenseStatus?.trialHours || 24} heures est définitivement désactivée.`,
+                      `Permanent license activated! The ${licenseStatus?.trialHours || 24}-hour limit is permanently disabled.`
                     ),
                   });
                 } else {

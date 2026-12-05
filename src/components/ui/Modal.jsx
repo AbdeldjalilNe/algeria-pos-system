@@ -1,10 +1,10 @@
-import React from 'react';
+import React, { useEffect } from 'react';
 import { X } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 
 /**
  * Reusable Premium Modal Component
- * Features glassmorphism, animations, and consistent layout.
+ * Features glassmorphism, animations, Escape-key dismiss, and consistent layout.
  */
 export default function Modal({ 
   isOpen, 
@@ -12,11 +12,24 @@ export default function Modal({
   title, 
   children, 
   footer, 
-  size = 'md', // sm, md, lg, xl
+  size = 'md', // sm, md, lg, xl, 2xl
   showClose = true,
   className = ""
 }) {
   const { lang } = useAppContext();
+
+  useEffect(() => {
+    if (!isOpen || !onClose) return;
+    const handleEsc = (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isOpen, onClose]);
 
   if (!isOpen) return null;
 
@@ -24,7 +37,8 @@ export default function Modal({
     sm: 'max-w-sm',
     md: 'max-w-md',
     lg: 'max-w-lg',
-    xl: 'max-w-2xl'
+    xl: 'max-w-2xl',
+    '2xl': 'max-w-5xl'
   };
 
   return (

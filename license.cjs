@@ -17,9 +17,11 @@ const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { app, safeStorage } = require('electron');
 
-const TRIAL_HOURS = 50;
+const TRIAL_HOURS = 24;
+const TRIAL_EPOCH = 'v1.1-24h';
 const HOUR_MS = 60 * 60 * 1000;
 const TRIAL_MS = TRIAL_HOURS * HOUR_MS;
+
 const CLOCK_SKEW_MS = 15 * 60 * 1000; // 15-minute tolerance for normal Windows NTP adjustments
 const HEARTBEAT_WRITE_MS = 5 * 60 * 1000;
 
@@ -286,7 +288,7 @@ async function readDbAnchors(prisma) {
   }
 }
 
-async function writeDbFirstRunDate(prisma, isoDate) {
+async function writeDbFirstRunDate(prisma, isoDate, { forceOverwrite = false } = {}) {
   if (!prisma || !isoDate) return;
   try {
     await prisma.storeSettings.upsert({
@@ -294,10 +296,17 @@ async function writeDbFirstRunDate(prisma, isoDate) {
       update: {},
       create: { id: 1 },
     });
-    await prisma.$executeRawUnsafe(
-      `UPDATE StoreSettings SET firstRunDate = ? WHERE id = 1 AND firstRunDate IS NULL`,
-      isoDate
-    );
+    if (forceOverwrite) {
+      await prisma.$executeRawUnsafe(
+        `UPDATE StoreSettings SET firstRunDate = ? WHERE id = 1`,
+        isoDate
+      );
+    } else {
+      await prisma.$executeRawUnsafe(
+        `UPDATE StoreSettings SET firstRunDate = ? WHERE id = 1 AND firstRunDate IS NULL`,
+        isoDate
+      );
+    }
   } catch {
     // Non-fatal: dual DPAPI anchors still persist trial state
   }
@@ -371,6 +380,7 @@ async function evaluateLicense(prisma, { forceHeartbeatWrite = false } = {}) {
     const isoNow = new Date(now).toISOString();
     state = {
       v: 1,
+      epoch: TRIAL_EPOCH,
       machineId,
       startedAt: isoNow,
       lastSeenAt: isoNow,
@@ -386,6 +396,7 @@ async function evaluateLicense(prisma, { forceHeartbeatWrite = false } = {}) {
     const lastSeenMs = Math.max(startMs, latestActivityMs || 0, now);
     state = {
       v: 1,
+      epoch: TRIAL_EPOCH,
       machineId,
       startedAt: startedIso,
       lastSeenAt: new Date(lastSeenMs).toISOString(),
@@ -396,6 +407,22 @@ async function evaluateLicense(prisma, { forceHeartbeatWrite = false } = {}) {
     if (!firstRunMs) {
       await writeDbFirstRunDate(prisma, startedIso);
     }
+  } else if (normalizeMachineId(state.machineId) === machineId && state.epoch !== TRIAL_EPOCH) {
+    // One-time v1.0 -> v1.1 trial epoch upgrade: grants a fresh 24h wall-clock trial from v1.1 first boot
+    // without touching products/sales/debts, while never bypassing machine-mismatch or resetting again on v1.1.
+    const startedIso = new Date(now).toISOString();
+    knownSessionStartMs = now;
+    state = {
+      v: 1,
+      epoch: TRIAL_EPOCH,
+      machineId,
+      startedAt: startedIso,
+      lastSeenAt: startedIso,
+      tampered: false,
+      tamperedReason: null,
+    };
+    persistDualAnchor('.sys_tr.dat', state);
+    await writeDbFirstRunDate(prisma, startedIso, { forceOverwrite: true });
   } else {
     // Existing readable trial state — validate integrity & earliest start anchor
     const parsedStart = Date.parse(state.startedAt);
@@ -403,8 +430,8 @@ async function evaluateLicense(prisma, { forceHeartbeatWrite = false } = {}) {
       firstRunMs && Number.isFinite(parsedStart)
         ? Math.min(firstRunMs, parsedStart)
         : Number.isFinite(parsedStart)
-        ? parsedStart
-        : firstRunMs || now;
+          ? parsedStart
+          : firstRunMs || now;
 
     knownSessionStartMs = effectiveStartMs;
 

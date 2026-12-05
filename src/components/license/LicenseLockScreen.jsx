@@ -29,6 +29,7 @@ export default function LicenseLockScreen() {
 
   const tampered = licenseStatus?.state === 'TAMPERED';
   const reason = licenseStatus?.reason;
+  const trialH = licenseStatus?.trialHours || 24;
 
   const reasonText =
     reason === 'machine-mismatch'
@@ -44,9 +45,9 @@ export default function LicenseLockScreen() {
           'The system clock was moved backwards. Enter your activation key to unlock the full version.'
         )
       : tr(
-          'انتهت فترة التجربة (50 ساعة). يرجى إدخال مفتاح التفعيل لمواصلة العمل دون فقدان أي بيانات.',
-          'La période d’évaluation (50 heures) est terminée. Saisissez votre clé d’activation pour continuer sans perdre aucune donnée.',
-          'The 50-hour evaluation period has ended. Enter your activation key to continue with all your data intact.'
+          `انتهت فترة التجربة (${trialH} ساعة). يرجى إدخال مفتاح التفعيل لمواصلة العمل دون فقدان أي بيانات.`,
+          `La période d’évaluation (${trialH} heures) est terminée. Saisissez votre clé d’activation pour continuer sans perdre aucune donnée.`,
+          `The ${trialH}-hour evaluation period has ended. Enter your activation key to continue with all your data intact.`
         );
 
   const fmtDate = (iso) => {
