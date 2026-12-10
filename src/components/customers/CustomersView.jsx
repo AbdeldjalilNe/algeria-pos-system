@@ -1,20 +1,29 @@
 import { useState, useEffect, useMemo } from 'react';
-import { Users, CreditCard, Search, HandCoins, Plus, Trash2 } from 'lucide-react';
+import { Users, CreditCard, Search, HandCoins, Plus, Trash2, Pencil, Printer, Receipt, ShoppingBag } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import Modal from '../ui/Modal';
 
+function extractSaleIdFromNote(note) {
+  if (!note) return null;
+  const m = /#(\d+)/.exec(String(note));
+  return m ? parseInt(m[1], 10) : null;
+}
+
 export default function CustomersView() {
-  const { t, tr, currency, user, validateAlgerianPhone } = useAppContext();
+  const { t, tr, currency, locale, user, validateAlgerianPhone } = useAppContext();
   const [searchTerm, setSearchTerm] = useState('');
   const [customers, setCustomers] = useState([]);
   const [selectedCustomer, setSelectedCustomer] = useState(null);
 
   const [showAddCustomer, setShowAddCustomer] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState(null);
   const [showTransactionModal, setShowTransactionModal] = useState(false);
   const [transactionType, setTransactionType] = useState('DEBT');
   const [amount, setAmount] = useState('');
   const [note, setNote] = useState('');
+  const [printAfterPayment, setPrintAfterPayment] = useState(false);
+  const [viewingSale, setViewingSale] = useState(null);
   const [newCustomer, setNewCustomer] = useState({ name: '', phone: '', customerNumber: '' });
   const [usedNumbers, setUsedNumbers] = useState([]);
   const [dialogConfig, setDialogConfig] = useState({ isOpen: false, title: '', message: '', type: 'INFO', onConfirm: null });
@@ -44,6 +53,23 @@ export default function CustomersView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const openCustomerModal = (customerToEdit = null) => {
+    if (customerToEdit) {
+      setEditingCustomer(customerToEdit);
+      setNewCustomer({
+        name: customerToEdit.name || '',
+        phone: customerToEdit.phone || '',
+        customerNumber: customerToEdit.customerNumber ? String(customerToEdit.customerNumber) : '',
+      });
+    } else {
+      setEditingCustomer(null);
+      let next = 1;
+      while (usedNumbers.includes(next)) next++;
+      setNewCustomer({ name: '', phone: '', customerNumber: String(next) });
+    }
+    setShowAddCustomer(true);
+  };
+
   const handleAddCustomer = async (e) => {
     if (e) e.preventDefault();
 
@@ -60,12 +86,22 @@ export default function CustomersView() {
 
     if (window.electronAPI) {
       try {
-        await window.electronAPI.createCustomer({
-          name: newCustomer.name,
-          phone: newCustomer.phone || null,
-          customerNumber: parseInt(newCustomer.customerNumber, 10),
-        });
+        if (editingCustomer && window.electronAPI.updateCustomer) {
+          await window.electronAPI.updateCustomer({
+            id: editingCustomer.id,
+            name: newCustomer.name.trim(),
+            phone: newCustomer.phone.trim() || null,
+            customerNumber: newCustomer.customerNumber ? parseInt(newCustomer.customerNumber, 10) : undefined,
+          });
+        } else {
+          await window.electronAPI.createCustomer({
+            name: newCustomer.name.trim(),
+            phone: newCustomer.phone.trim() || null,
+            customerNumber: parseInt(newCustomer.customerNumber, 10),
+          });
+        }
         setShowAddCustomer(false);
+        setEditingCustomer(null);
         setNewCustomer({ name: '', phone: '', customerNumber: '' });
         loadCustomers();
       } catch (err) {
@@ -80,10 +116,61 @@ export default function CustomersView() {
     }
   };
 
+  const handlePrintCreditReceipt = (customer, lastPaymentAmount = 0, paymentNote = '') => {
+    if (!customer) return;
+    const remainingDebt = Math.max(
+      0,
+      Math.round(((Number(customer.totalDebt) || 0) - Number(lastPaymentAmount || 0)) * 100) / 100
+    );
+    window.dispatchEvent(
+      new CustomEvent('trigger-credit-receipt', {
+        detail: {
+          data: {
+            id: `CR-${customer.customerNumber || customer.id}`,
+            createdAt: new Date().toISOString(),
+            creditStatement: {
+              title:
+                lastPaymentAmount > 0
+                  ? tr('وصل تسديد دفعة (كريدي)', 'REÇU DE VERSEMENT', 'PAYMENT RECEIPT')
+                  : tr('كشف رصيد الكريدي', 'RELEVÉ DE CRÉDIT', 'CREDIT STATEMENT'),
+              customerName: customer.name,
+              customerNumber: customer.customerNumber || customer.id,
+              customerPhone: customer.phone || '',
+              lastPaymentAmount,
+              remainingDebt,
+              note: paymentNote,
+            },
+          },
+        },
+      })
+    );
+  };
+
+  const handleOpenLinkedSale = async (saleId) => {
+    if (!saleId || !window.electronAPI?.getSaleById) return;
+    try {
+      const sale = await window.electronAPI.getSaleById(saleId);
+      if (sale) {
+        setViewingSale(sale);
+      } else {
+        setDialogConfig({
+          isOpen: true,
+          title: tr('تنبيه', 'Information', 'Notice'),
+          message: tr(`الفاتورة #${saleId} محذوفة أو غير موجودة`, `La vente #${saleId} n’existe plus`, `Sale #${saleId} no longer exists`),
+          type: 'INFO',
+          onConfirm: null,
+        });
+      }
+    } catch (err) {
+      console.error('Failed to load linked sale:', err);
+    }
+  };
+
   const handleTransaction = async (e) => {
     if (e) e.preventDefault();
     if (window.electronAPI && selectedCustomer) {
       const amt = parseFloat(amount);
+      if (!Number.isFinite(amt) || amt <= 0) return;
 
       if (transactionType === 'PAYMENT' && amt > selectedCustomer.totalDebt) {
         setDialogConfig({
@@ -97,15 +184,20 @@ export default function CustomersView() {
       }
 
       try {
+        const finalNote = note || (transactionType === 'DEBT' ? tr('دين معلق', 'Crédit', 'Credit') : tr('تسديد دفعة', 'Versement', 'Payment'));
         await window.electronAPI.addCreditTransaction({
           customerId: selectedCustomer.id,
           amount: amt,
           type: transactionType,
-          note: note || (transactionType === 'DEBT' ? tr('دين معلق', 'Crédit', 'Credit') : tr('تسديد دفعة', 'Versement', 'Payment')),
+          note: finalNote,
         });
+        if (transactionType === 'PAYMENT' && printAfterPayment) {
+          handlePrintCreditReceipt(selectedCustomer, amt, finalNote);
+        }
         setShowTransactionModal(false);
         setAmount('');
         setNote('');
+        setPrintAfterPayment(false);
         loadCustomers();
         window.dispatchEvent(new CustomEvent('sales-updated'));
       } catch (err) {
@@ -180,7 +272,7 @@ export default function CustomersView() {
           </p>
         </div>
         <button
-          onClick={() => setShowAddCustomer(true)}
+          onClick={() => openCustomerModal(null)}
           className="bg-brand-500 hover:bg-brand-600 text-white px-4 py-2 rounded-xl font-medium shadow-md transition-colors flex items-center gap-2"
         >
           <Plus className="w-5 h-5" />
@@ -247,14 +339,33 @@ export default function CustomersView() {
                   <Users className="w-6 h-6" />
                 </div>
                 <div className="min-w-0 flex-1">
-                  <div className="flex justify-between items-center">
+                  <div className="flex justify-between items-center gap-2">
                     <h2 className="text-lg font-bold text-slate-800 dark:text-white truncate">{selectedCustomer.name}</h2>
-                    <button
-                      onClick={handleDeleteCustomer}
-                      className="p-1.5 text-red-300 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handlePrintCreditReceipt(selectedCustomer, 0, '')}
+                        title={tr('طباعة كشف الرصيد (80 مم)', 'Imprimer relevé de crédit (80mm)', 'Print balance receipt')}
+                        className="p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 rounded-lg transition-all"
+                      >
+                        <Printer className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openCustomerModal(selectedCustomer)}
+                        title={tr('تعديل بيانات الزبون', 'Modifier le client', 'Edit customer')}
+                        className="p-1.5 text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/10 rounded-lg transition-all"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDeleteCustomer}
+                        className="p-1.5 text-red-300 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('total_debt')}:</span>
@@ -293,19 +404,46 @@ export default function CustomersView() {
                   {tr('سجل المعاملات', 'Historique des transactions', 'Transaction History')}
                 </h4>
                 <div className="flex-1 overflow-y-auto space-y-2 custom-scrollbar pe-1">
-                  {selectedCustomer.debts?.map((d) => (
-                    <div key={d.id} className="flex justify-between items-center text-sm border-b border-slate-100 dark:border-slate-700 pb-2">
-                      <div>
-                        <span className={d.type === 'DEBT' ? 'text-red-500 font-bold' : 'text-green-500 font-bold'}>
-                          {d.type === 'DEBT' ? tr('كريدي', 'Crédit', 'Debt') : tr('تسديد', 'Versement', 'Payment')}
+                  {selectedCustomer.debts?.map((d) => {
+                    const linkedSaleId = extractSaleIdFromNote(d.note);
+                    return (
+                      <div key={d.id} className="flex justify-between items-center text-sm border-b border-slate-100 dark:border-slate-700 pb-2.5 gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className={d.type === 'DEBT' ? 'text-red-500 font-bold' : 'text-green-500 font-bold'}>
+                              {d.type === 'DEBT' ? tr('كريدي', 'Crédit', 'Debt') : tr('تسديد', 'Versement', 'Payment')}
+                            </span>
+                            {d.createdAt && (
+                              <span className="text-[11px] text-slate-400 font-mono">
+                                {new Date(d.createdAt).toLocaleString(locale, {
+                                  month: 'short',
+                                  day: 'numeric',
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 mt-0.5 flex-wrap">
+                            <p className="text-xs text-slate-500 dark:text-slate-400">{d.note}</p>
+                            {linkedSaleId && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenLinkedSale(linkedSaleId)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-brand-50 dark:bg-brand-500/15 hover:bg-brand-500 hover:text-white text-brand-600 dark:text-brand-400 text-[10px] font-black transition-colors"
+                              >
+                                <Receipt className="w-3 h-3" />
+                                {tr(`عرض فاتورة #${linkedSaleId}`, `Voir Facture #${linkedSaleId}`, `View Sale #${linkedSaleId}`)}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                        <span className="text-slate-700 dark:text-slate-200 font-mono font-bold shrink-0">
+                          {Number(d.amount).toLocaleString()} {currency}
                         </span>
-                        <p className="text-xs text-slate-400">{d.note}</p>
                       </div>
-                      <span className="text-slate-600 dark:text-slate-300 font-mono">
-                        {d.amount} {currency}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                   {(!selectedCustomer.debts || selectedCustomer.debts.length === 0) && (
                     <p className="text-slate-400 text-xs text-center">
                       {tr('لا توجد عمليات مسجلة', 'Aucune opération enregistrée', 'No history found')}
@@ -329,18 +467,21 @@ export default function CustomersView() {
         </div>
       </div>
 
-      {/* Add Customer Modal */}
+      {/* Add / Edit Customer Modal */}
       <Modal
         isOpen={showAddCustomer}
-        onClose={() => setShowAddCustomer(false)}
-        title={t('new_customer')}
+        onClose={() => {
+          setShowAddCustomer(false);
+          setEditingCustomer(null);
+        }}
+        title={editingCustomer ? tr('تعديل بيانات الزبون', 'Modifier le client', 'Edit Customer') : t('new_customer')}
         size="sm"
         footer={
           <button
             onClick={handleAddCustomer}
             className="w-full bg-brand-500 hover:bg-brand-600 text-white font-bold py-3 rounded-xl shadow-lg active:scale-95 transition-all"
           >
-            {t('save')}
+            {editingCustomer ? tr('حفظ التعديلات', 'Enregistrer', 'Save Changes') : t('save')}
           </button>
         }
       >
@@ -352,7 +493,8 @@ export default function CustomersView() {
             <input
               type="number"
               className={`w-full bg-slate-50/50 dark:bg-slate-900/50 border ${
-                usedNumbers.includes(parseInt(newCustomer.customerNumber, 10))
+                usedNumbers.includes(parseInt(newCustomer.customerNumber, 10)) &&
+                parseInt(newCustomer.customerNumber, 10) !== editingCustomer?.customerNumber
                   ? 'border-red-500'
                   : 'border-slate-200 dark:border-slate-700'
               } rounded-2xl p-3 outline-none focus:border-brand-500 font-bold`}
@@ -360,11 +502,12 @@ export default function CustomersView() {
               onChange={(e) => setNewCustomer({ ...newCustomer, customerNumber: e.target.value })}
               placeholder="1, 2, 3..."
             />
-            {usedNumbers.includes(parseInt(newCustomer.customerNumber, 10)) && (
-              <p className="text-[10px] text-red-500 mt-1 font-bold">
-                {tr('هذا الرقم مستخدم لزبون آخر', 'Ce numéro est déjà utilisé', 'This number is already assigned')}
-              </p>
-            )}
+            {usedNumbers.includes(parseInt(newCustomer.customerNumber, 10)) &&
+              parseInt(newCustomer.customerNumber, 10) !== editingCustomer?.customerNumber && (
+                <p className="text-[10px] text-red-500 mt-1 font-bold">
+                  {tr('هذا الرقم مستخدم لزبون آخر', 'Ce numéro est déjà utilisé', 'This number is already assigned')}
+                </p>
+              )}
           </div>
           <div>
             <label className="text-xs font-bold text-slate-500 mb-1 block uppercase tracking-wider">{t('customer_name')}</label>
@@ -415,9 +558,20 @@ export default function CustomersView() {
             <h4 className="font-bold text-slate-800 dark:text-white text-lg">{selectedCustomer?.name}</h4>
           </div>
           <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-              {tr('المبلغ', 'Montant', 'Amount')} ({currency})
-            </label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">
+                {tr('المبلغ', 'Montant', 'Amount')} ({currency})
+              </label>
+              {transactionType === 'PAYMENT' && selectedCustomer?.totalDebt > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setAmount(String(selectedCustomer.totalDebt))}
+                  className="px-2.5 py-1 rounded-lg bg-green-50 dark:bg-green-500/15 hover:bg-green-500 hover:text-white text-green-700 dark:text-green-300 text-[11px] font-black transition-colors"
+                >
+                  {tr(`تسديد الكل (${selectedCustomer.totalDebt.toLocaleString()})`, `Tout solder (${selectedCustomer.totalDebt.toLocaleString()})`, `Pay Full (${selectedCustomer.totalDebt.toLocaleString()})`)}
+                </button>
+              )}
+            </div>
             <input
               required
               type="number"
@@ -442,7 +596,86 @@ export default function CustomersView() {
               onChange={(e) => setNote(e.target.value)}
             />
           </div>
+          {transactionType === 'PAYMENT' && (
+            <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={printAfterPayment}
+                onChange={(e) => setPrintAfterPayment(e.target.checked)}
+                className="w-4 h-4 accent-green-500"
+              />
+              <Printer className="w-4 h-4 text-green-600" />
+              <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                {tr('طباعة وصل التسديد تلقائياً (80 مم)', 'Imprimer le reçu de versement (80mm)', 'Print payment receipt (80mm)')}
+              </span>
+            </label>
+          )}
         </form>
+      </Modal>
+
+      {/* Linked Sale Details Modal (Click Facture #N directly from Customer Debt History!) */}
+      <Modal
+        isOpen={!!viewingSale}
+        onClose={() => setViewingSale(null)}
+        title={
+          viewingSale ? (
+            <span className="flex items-center gap-2">
+              <ShoppingBag className="w-5 h-5 text-brand-500" />
+              {t('sale_id')} #{viewingSale.id}
+            </span>
+          ) : (
+            ''
+          )
+        }
+        size="md"
+        footer={
+          viewingSale && (
+            <button
+              type="button"
+              onClick={() =>
+                window.dispatchEvent(new CustomEvent('trigger-print', { detail: { data: viewingSale } }))
+              }
+              className="w-full bg-brand-500 hover:bg-brand-600 text-white font-bold py-3 rounded-xl shadow-md flex items-center justify-center gap-2"
+            >
+              <Printer className="w-4 h-4" />
+              {tr('إعادة طباعة التذكرة', 'Réimprimer le ticket', 'Reprint Receipt')}
+            </button>
+          )
+        }
+      >
+        {viewingSale && (
+          <div className="space-y-3">
+            <p className="text-xs text-slate-400 font-mono">
+              {new Date(viewingSale.createdAt).toLocaleString(locale)}
+            </p>
+            <div className="space-y-2 max-h-64 overflow-y-auto custom-scrollbar">
+              {(viewingSale.items || []).map((item, idx) => (
+                <div
+                  key={item.id || idx}
+                  className="flex justify-between items-center p-2.5 rounded-xl border border-slate-100 dark:border-slate-700 text-sm"
+                >
+                  <div>
+                    <p className="font-bold text-slate-800 dark:text-white">
+                      {item.product?.name || item.productName || tr('منتج', 'Article', 'Item')}
+                    </p>
+                    <p className="text-xs text-slate-400 font-mono">
+                      {item.quantity} × {Number(item.unitPrice).toLocaleString()} {currency}
+                    </p>
+                  </div>
+                  <span className="font-mono font-bold text-brand-600 dark:text-brand-400">
+                    {Number(item.subtotal).toLocaleString()} {currency}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="pt-3 border-t border-slate-200 dark:border-slate-700 flex justify-between items-center font-black text-lg">
+              <span>{t('total')}</span>
+              <span className="font-mono text-brand-600 dark:text-brand-400">
+                {Number(viewingSale.totalAmount).toLocaleString()} {currency}
+              </span>
+            </div>
+          </div>
+        )}
       </Modal>
 
       <ConfirmDialog

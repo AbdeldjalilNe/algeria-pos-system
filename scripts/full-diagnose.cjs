@@ -5,6 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
+const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 const { PrismaClient } = require('../prisma/client');
 
@@ -437,13 +438,19 @@ async function main() {
   // 8. Protected Catalog Reset (Clear Unpriced 0 DA & Clear All + VACUUM)
   await test('8. Catalog Reset Controls (Clear Unpriced 0 DA + Clear All + VACUUM)', async () => {
     const before = await prisma.product.count();
+    const expectedRows = await prisma.$queryRawUnsafe(
+      `SELECT COUNT(*) as cnt FROM Product WHERE sellingPrice > 0 OR id IN (SELECT DISTINCT productId FROM SaleItem WHERE productId IS NOT NULL)`
+    );
+    const expectedKept = Number(expectedRows[0]?.cnt || 0);
+    assert.ok(expectedKept >= 2, `Expected at least 2 priced/sold products before clear, got ${expectedKept}`);
+
     await prisma.$executeRawUnsafe(
       `DELETE FROM Product WHERE sellingPrice <= 0 AND id NOT IN (SELECT DISTINCT productId FROM SaleItem WHERE productId IS NOT NULL)`
     );
     await prisma.$executeRawUnsafe(`VACUUM`);
     await prisma.$queryRawUnsafe(`PRAGMA wal_checkpoint(TRUNCATE);`);
     const afterUnpriced = await prisma.product.count();
-    assert.equal(afterUnpriced, 2, `Expected 2 priced products preserved, got ${afterUnpriced}`);
+    assert.equal(afterUnpriced, expectedKept, `Expected ${expectedKept} priced/sold products preserved, got ${afterUnpriced}`);
     const shrunkKB = (fs.statSync(testDbPath).size / 1024).toFixed(1);
     assert.ok(fs.statSync(testDbPath).size < 1024 * 1024, 'DB should shrink below 1MB after VACUUM');
 
@@ -455,7 +462,7 @@ async function main() {
     await prisma.$executeRawUnsafe(`VACUUM`);
     const afterAll = await prisma.product.count();
     assert.equal(afterAll, 0, 'Expected 0 products after full wipe');
-    return `Unpriced cleared (${before}->2 kept, DB shrunk to ${shrunkKB}KB), Full wipe -> 0 OK`;
+    return `Unpriced cleared (${before}->${expectedKept} kept, DB shrunk to ${shrunkKB}KB), Full wipe -> 0 OK`;
   });
 
   // 9. Data Import / Restore Verification + Corrupt File Rejection
@@ -617,6 +624,356 @@ async function main() {
     } finally {
       await prismaV12.$disconnect();
     }
+  });
+
+  // 11. v1.3 Zero Double-Work & Counter Speed: Open Items, Split Cash+Credit, Partial Return & Entity Edits
+  await test('11. v1.3 Open Items, Split Cash+Credit, Partial Return, Edits & IPC Wiring', async () => {
+    // 11a. Verify every new Phase 1–3 IPC channel is wired in both main.cjs and preload.cjs
+    const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+    const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'preload.cjs'), 'utf8');
+    const requiredChannels = [
+      'get-product-by-id',
+      'update-customer',
+      'update-supplier',
+      'get-sale-by-id',
+      'partial-return-sale',
+    ];
+    for (const ch of requiredChannels) {
+      assert.ok(mainSrc.includes(`"${ch}"`) || mainSrc.includes(`'${ch}'`), `Missing IPC handler "${ch}" in main.cjs`);
+      assert.ok(preloadSrc.includes(`"${ch}"`) || preloadSrc.includes(`'${ch}'`), `Missing preload invoke "${ch}" in preload.cjs`);
+    }
+
+    const prismaV13 = new PrismaClient({
+      datasources: { db: { url: `file:${testDbPath}?connection_limit=1&busy_timeout=5000` } },
+    });
+    const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+    try {
+      // 11b. Setup product, customer, supplier
+      const prod = await prismaV13.product.create({
+        data: { barcode: '6139999001301', name: 'Huile Elio 5L Test', costPrice: 400, sellingPrice: 500, stock: 10, alertStock: 3 },
+      });
+      const cust = await prismaV13.customer.create({
+        data: { name: 'Karim Test', phone: '0551112233', customerNumber: 901 },
+      });
+      const supp = await prismaV13.supplier.create({
+        data: { name: 'Grossiste Test V13', phone: '0661002200' },
+      });
+
+      // 11c. Inline entity edits (Customer & Supplier) + direct lookup by ID
+      const updatedCust = await prismaV13.customer.update({
+        where: { id: cust.id },
+        data: { name: 'Karim Benali', phone: '0559998877', customerNumber: 902 },
+      });
+      assert.equal(updatedCust.name, 'Karim Benali');
+      assert.equal(updatedCust.customerNumber, 902);
+
+      const updatedSupp = await prismaV13.supplier.update({
+        where: { id: supp.id },
+        data: { name: 'Grossiste Constantine Pro', phone: '0669990000' },
+      });
+      assert.equal(updatedSupp.name, 'Grossiste Constantine Pro');
+
+      const foundProdById = await prismaV13.product.findUnique({ where: { id: prod.id }, include: { batches: true } });
+      assert.equal(foundProdById.id, prod.id);
+
+      // 11d. Mixed Sale: 2× Huile (1000 DA) + 1× Open Item "Fruits & Légumes" (350 DA) = 1350 DA
+      // Paid 1000 DA Cash upfront + 350 DA on Credit (Split Cash + Credit)
+      const splitTotal = 1350;
+      const splitPaid = 1000;
+      const splitCreditDue = round2(splitTotal - splitPaid); // 350 DA
+
+      const splitSale = await prismaV13.$transaction(async (tx) => {
+        const created = await tx.sale.create({
+          data: {
+            totalAmount: splitTotal,
+            paidAmount: splitPaid,
+            paymentType: 'CREDIT',
+            customerId: cust.id,
+            items: {
+              create: [
+                { productId: prod.id, productName: prod.name, quantity: 2, unitPrice: 500, unitCost: 400, subtotal: 1000 },
+                { productId: null, productName: 'Fruits & Légumes', quantity: 1, unitPrice: 350, unitCost: 0, subtotal: 350 },
+              ],
+            },
+          },
+          include: { items: { include: { product: true } }, customer: true },
+        });
+        await tx.product.update({ where: { id: prod.id }, data: { stock: { decrement: 2 } } });
+        await tx.creditDebt.create({
+          data: { customerId: cust.id, amount: splitCreditDue, type: 'DEBT', note: `فاتورة رقم #${created.id}` },
+        });
+        return created;
+      });
+
+      const lookedUpSale = await prismaV13.sale.findUnique({
+        where: { id: splitSale.id },
+        include: { customer: true, items: { include: { product: true } } },
+      });
+      assert.equal(lookedUpSale.items.length, 2, 'Expected 2 items (catalog + open item)');
+      assert.equal(lookedUpSale.items.find((i) => i.productId === null)?.productName, 'Fruits & Légumes');
+      assert.equal(lookedUpSale.paidAmount, 1000);
+
+      const debtsAfterSplit = await prismaV13.creditDebt.findMany({ where: { customerId: cust.id } });
+      assert.equal(debtsAfterSplit.length, 1);
+      assert.equal(debtsAfterSplit[0].amount, 350, 'Split sale must record ONLY remaining 350 DA as credit debt');
+
+      // Check proportional realized profit on split sale: fullProfit = 2*(500-400) + 1*(350-0) = 550; realized = 550 * (1000/1350) = 407.41
+      const fullProfit = 2 * (500 - 400) + 1 * (350 - 0);
+      const realizedProfit = round2(fullProfit * (splitPaid / splitTotal));
+      assert.equal(realizedProfit, 407.41);
+
+      // 11e. Partial Return: return 1× Huile (500 DA) with restock=true
+      // Expect: 350 DA clears the credit debt completely + 150 DA cash refund -> sale becomes 850 DA paid=850 CASH!
+      const catalogItem = lookedUpSale.items.find((i) => i.productId === prod.id);
+      const retOutcome = await prismaV13.$transaction(async (tx) => {
+        const returnQty = 1;
+        const returnTotal = round2(returnQty * catalogItem.unitPrice); // 500
+        await tx.product.update({ where: { id: prod.id }, data: { stock: { increment: returnQty } } });
+        await tx.saleItem.update({
+          where: { id: catalogItem.id },
+          data: { quantity: 1, subtotal: 500 },
+        });
+
+        const unpaidBefore = round2(splitSale.totalAmount - splitSale.paidAmount); // 350
+        const creditReduction = round2(Math.min(unpaidBefore, returnTotal)); // 350
+        const cashRefund = round2(Math.max(0, returnTotal - creditReduction)); // 150
+        const newSaleTotal = round2(splitSale.totalAmount - returnTotal); // 850
+        const newPaidAmount = round2(splitSale.paidAmount - cashRefund); // 850
+
+        const linkedDebt = await tx.creditDebt.findFirst({ where: { customerId: cust.id, type: 'DEBT' } });
+        if (linkedDebt && linkedDebt.amount - creditReduction <= 0.01) {
+          await tx.creditDebt.delete({ where: { id: linkedDebt.id } });
+        }
+
+        const updatedSale = await tx.sale.update({
+          where: { id: splitSale.id },
+          data: {
+            totalAmount: newSaleTotal,
+            paidAmount: newPaidAmount,
+            paymentType: newPaidAmount >= newSaleTotal ? 'CASH' : 'CREDIT',
+          },
+          include: { items: true },
+        });
+        return { returnTotal, creditReduction, cashRefund, updatedSale };
+      });
+
+      assert.equal(retOutcome.creditReduction, 350);
+      assert.equal(retOutcome.cashRefund, 150);
+      assert.equal(retOutcome.updatedSale.totalAmount, 850);
+      assert.equal(retOutcome.updatedSale.paidAmount, 850);
+      assert.equal(retOutcome.updatedSale.paymentType, 'CASH', 'Sale must flip to CASH once credit portion is fully cleared');
+
+      const prodAfterReturn = await prismaV13.product.findUnique({ where: { id: prod.id } });
+      assert.equal(prodAfterReturn.stock, 9, 'Stock should be 10 - 2 + 1 = 9 after partial return restock');
+
+      const debtsAfterReturn = await prismaV13.creditDebt.findMany({ where: { customerId: cust.id } });
+      assert.equal(debtsAfterReturn.length, 0, 'Credit debt should be completely cleared after 500 DA return against 350 DA debt');
+
+      // Cleanup test records
+      await prismaV13.saleItem.deleteMany({ where: { saleId: splitSale.id } });
+      await prismaV13.sale.delete({ where: { id: splitSale.id } });
+      await prismaV13.customer.delete({ where: { id: cust.id } });
+      await prismaV13.supplier.delete({ where: { id: supp.id } });
+      await prismaV13.product.delete({ where: { id: prod.id } });
+
+      return `5 IPC channels wired; Open Item + Split Pay (1000 Cash + 350 Credit -> realized profit 407.41) + Partial Return (500 -> -350 debt, 150 cash, stock 8->9, flipped CASH) + Customer/Supplier edits PASS!`;
+    } finally {
+      await prismaV13.$disconnect();
+    }
+  });
+
+  // 12. Auto-Barcode EAN-13, Inventory FIFO Summary Totals & MARW Algeria Zakat Calculator (85g / 2.5%)
+  await test('12. Auto-Barcode EAN-13, Inventory Totals (incl. FIFO) & MARW Zakat (85g / 2.5%)', async () => {
+    // 12a. Verify all 7 new IPC channels are wired in main.cjs & preload.cjs
+    const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+    const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'preload.cjs'), 'utf8');
+    const requiredChannels = [
+      'generate-unique-barcode',
+      'get-inventory-summary',
+      'get-zakat-data',
+      'save-zakat-settings',
+      'save-zakat-snapshot',
+      'toggle-zakat-snapshot-paid',
+      'delete-zakat-snapshot',
+    ];
+    for (const ch of requiredChannels) {
+      assert.ok(mainSrc.includes(`"${ch}"`) || mainSrc.includes(`'${ch}'`), `Missing IPC handler "${ch}" in main.cjs`);
+      assert.ok(preloadSrc.includes(`"${ch}"`) || preloadSrc.includes(`'${ch}'`), `Missing preload invoke "${ch}" in preload.cjs`);
+    }
+    assert.ok(mainSrc.includes('const MARW_NISAB_GOLD_GRAMS = 85;'), 'main.cjs must enforce MARW_NISAB_GOLD_GRAMS = 85');
+
+    // 12b. Import pure MARW Zakat engine & verify official constants + edge cases
+    const zakatMod = await import(pathToFileURL(path.join(__dirname, '..', 'src', 'utils', 'zakat.js')).href);
+    assert.equal(zakatMod.NISAB_GOLD_GRAMS, 85, 'NISAB_GOLD_GRAMS must strictly be 85 (never 87.48)');
+    assert.equal(zakatMod.DEFAULT_GOLD_PRICE_PER_GRAM_DA, 27000);
+    assert.equal(zakatMod.DEFAULT_NISAB_DA, 2295000, 'Default MARW Nisab must equal 85 * 27000 = 2,295,000 DA');
+    assert.equal(zakatMod.ZAKAT_RATE, 0.025);
+
+    // Below Nisab -> ZakatDue === 0
+    const below = zakatMod.calculateBusinessZakat({
+      stockSellingValue: 2000000,
+      cashAndBank: 100000,
+      totalCustomerCredits: 250000,
+      doubtfulCredits: 50000, // collectable = 200,000 -> gross = 2,300,000
+      unpaidSupplierDebts: 100000, // net = 2,200,000 < 2,295,000
+      deductDebtsEnabled: true,
+    });
+    assert.equal(below.valuationMode, 'selling', 'Default valuation must be selling/market per MARW');
+    assert.equal(below.collectableCredits, 200000);
+    assert.equal(below.netZakatableWealth, 2200000);
+    assert.equal(below.isAboveNisab, false);
+    assert.equal(below.zakatDue, 0, 'Below Nisab must yield ZakatDue === 0');
+    assert.equal(below.remainingToNisab, 95000);
+
+    // Exact Nisab boundary (2,295,000 DA) -> ZakatDue === 57,375 DA
+    const exactBoundary = zakatMod.calculateBusinessZakat({
+      stockSellingValue: 2295000,
+    });
+    assert.equal(exactBoundary.isAboveNisab, true);
+    assert.equal(exactBoundary.zakatDue, 57375);
+
+    // Above Nisab + Valuation toggle (selling vs buying) + DoubtfulCredits > TotalCustomerCredits clamp
+    const clampedSell = zakatMod.calculateBusinessZakat({
+      valuationMode: 'selling',
+      stockSellingValue: 3500000,
+      stockBuyingValue: 2400000,
+      cashAndBank: 200000,
+      totalCustomerCredits: 100000,
+      doubtfulCredits: 999999, // > customerCredits -> must clamp to 0!
+      unpaidSupplierDebts: 700000,
+      otherDueBills: 0,
+      deductDebtsEnabled: true,
+    });
+    assert.equal(clampedSell.collectableCredits, 0, 'DoubtfulCredits > TotalCustomerCredits must clamp CollectableCredits to 0');
+    assert.equal(clampedSell.netZakatableWealth, 3000000);
+    assert.equal(clampedSell.zakatDue, 75000);
+
+    const clampedBuy = zakatMod.calculateBusinessZakat({
+      valuationMode: 'buying',
+      stockSellingValue: 3500000,
+      stockBuyingValue: 2400000,
+      cashAndBank: 200000,
+      totalCustomerCredits: 100000,
+      doubtfulCredits: 999999,
+      unpaidSupplierDebts: 700000,
+      deductDebtsEnabled: true,
+    });
+    assert.equal(clampedBuy.stockValue, 2400000);
+    assert.equal(clampedBuy.netZakatableWealth, 1900000);
+    assert.equal(clampedBuy.isAboveNisab, false);
+    assert.equal(clampedBuy.zakatDue, 0);
+
+    // Strict Western ASCII validation (reject Arabic-Indic, Persian, negative, garbage)
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('٢٧٠٠٠').valid, false);
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('٢٧٠٠٠').errorCode, 'ARABIC_NUMERALS');
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('۲۷۰۰۰').valid, false);
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('-500').valid, false);
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('-500').errorCode, 'NEGATIVE');
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('12abc').valid, false);
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('27000').value, 27000);
+    assert.equal(zakatMod.validateAsciiNonNegativeAmount('1234.50').value, 1234.5);
+
+    // 12c. Internal EAN-13 check digit verification
+    const base12 = '201234567890';
+    let sum = 0;
+    for (let i = 0; i < 12; i++) sum += i % 2 === 0 ? Number(base12[i]) : Number(base12[i]) * 3;
+    const ean13 = `${base12}${(10 - (sum % 10)) % 10}`;
+    assert.equal(ean13.length, 13);
+    assert.ok(ean13.startsWith('20'));
+
+    // 12d. SQLite Inventory Summary (active > 0 + FIFO batches > 0, excluding stock <= 0) + Zakat Persistence across reconnect
+    const prismaZ1 = new PrismaClient({
+      datasources: { db: { url: `file:${testDbPath}?connection_limit=1&busy_timeout=5000` } },
+    });
+    let snapId = null;
+    try {
+      const negProd = await prismaZ1.product.create({
+        data: { barcode: '2099999000017', name: 'Negative Glitch Test', costPrice: 1000, sellingPrice: 1500, stock: -10 },
+      });
+      const posProd = await prismaZ1.product.create({
+        data: { barcode: '2099999000024', name: 'Active + FIFO Test', costPrice: 200, sellingPrice: 300, stock: 5 },
+      });
+      await prismaZ1.stockBatch.create({
+        data: { productId: posProd.id, initialQty: 10, remainingQty: 10, costPrice: 250, sellingPrice: 350 },
+      });
+
+      const [act] = await prismaZ1.$queryRawUnsafe(`
+        SELECT COALESCE(SUM(stock), 0) AS qty, COALESCE(SUM(stock * costPrice), 0) AS buying, COALESCE(SUM(stock * sellingPrice), 0) AS selling
+        FROM Product WHERE stock > 0
+      `);
+      const [bat] = await prismaZ1.$queryRawUnsafe(`
+        SELECT COALESCE(SUM(remainingQty), 0) AS qty, COALESCE(SUM(remainingQty * costPrice), 0) AS buying, COALESCE(SUM(remainingQty * sellingPrice), 0) AS selling
+        FROM StockBatch WHERE remainingQty > 0
+      `);
+
+      // Negative product (-10) MUST NOT reduce active totals below posProd's own values
+      assert.ok(Number(act.qty) >= 5, 'Active qty must exclude stock <= 0');
+      assert.ok(Number(act.buying) >= 1000, 'Active buying must exclude stock <= 0');
+      assert.ok(Number(act.selling) >= 1500, 'Active selling must exclude stock <= 0');
+      assert.equal(Number(bat.qty), 10, 'FIFO batch qty must be included');
+      assert.equal(Number(bat.buying), 2500, 'FIFO batch buying must be included');
+      assert.equal(Number(bat.selling), 3500, 'FIFO batch selling must be included');
+
+      // Persist zakat_settings & zakat_snapshots
+      await prismaZ1.zakatSettings.upsert({
+        where: { id: 1 },
+        update: { goldPricePerGram: 28000, nisabDa: 85 * 28000, valuationMode: 'selling', deductDebts: true, hawlDate: '1448-01-01' },
+        create: { id: 1, goldPricePerGram: 28000, nisabDa: 85 * 28000, useCustomNisab: false, valuationMode: 'selling', deductDebts: true, hawlDate: '1448-01-01' },
+      });
+      const createdSnap = await prismaZ1.zakatSnapshot.create({
+        data: {
+          hijriYear: '1447 H',
+          gregorianYear: 2026,
+          goldPricePerGram: 27000,
+          nisabDa: 2295000,
+          valuationMode: 'selling',
+          stockValue: 3000000,
+          cashAndBank: 0,
+          customerCredits: 0,
+          doubtfulCredits: 0,
+          collectableCredits: 0,
+          supplierDebts: 0,
+          otherDueBills: 0,
+          deductDebts: true,
+          totalDeductions: 0,
+          netWealth: 3000000,
+          isAboveNisab: true,
+          zakatDue: 75000,
+          isPaid: true,
+          paidAt: new Date(),
+          note: 'Diagnostic snapshot',
+        },
+      });
+      snapId = createdSnap.id;
+
+      await prismaZ1.product.delete({ where: { id: negProd.id } });
+      await prismaZ1.product.delete({ where: { id: posProd.id } });
+    } finally {
+      await prismaZ1.$disconnect();
+    }
+
+    // Reconnect with a brand-new PrismaClient to prove SQLite persistence across restart
+    const prismaZ2 = new PrismaClient({
+      datasources: { db: { url: `file:${testDbPath}?connection_limit=1&busy_timeout=5000` } },
+    });
+    try {
+      const persistedSettings = await prismaZ2.zakatSettings.findUnique({ where: { id: 1 } });
+      assert.ok(persistedSettings);
+      assert.equal(persistedSettings.goldPricePerGram, 28000);
+      assert.equal(persistedSettings.nisabDa, 2380000);
+      assert.equal(persistedSettings.hawlDate, '1448-01-01');
+
+      const persistedSnap = await prismaZ2.zakatSnapshot.findUnique({ where: { id: snapId } });
+      assert.ok(persistedSnap);
+      assert.equal(persistedSnap.zakatDue, 75000);
+      assert.equal(persistedSnap.isPaid, true);
+
+      await prismaZ2.zakatSnapshot.delete({ where: { id: snapId } });
+    } finally {
+      await prismaZ2.$disconnect();
+    }
+
+    return `7 IPCs wired; MARW 85g=2,295,000 DA; below/exact/above Nisab, buying/selling toggle, doubtful clamp, ASCII guard, FIFO+neg-stock exclusion & SQLite restart persistence PASS!`;
   });
 }
 

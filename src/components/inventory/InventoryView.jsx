@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   PackageOpen,
   AlertTriangle,
@@ -13,6 +14,8 @@ import {
   X,
   Layers,
   Zap,
+  Printer,
+  Scale,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import AddProductModal from './AddProductModal';
@@ -21,10 +24,14 @@ import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
 import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
+import { playBeep } from '../../utils/sound';
+import { formatDzd } from '../../utils/zakat';
 
 const PAGE_SIZE = 50;
 
 export default function InventoryView() {
+  const location = useLocation();
+  const navigate = useNavigate();
   const { t, tr, currency, user } = useAppContext();
   const [searchTerm, setSearchTerm] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
@@ -38,6 +45,7 @@ export default function InventoryView() {
   const [pinnedCount, setPinnedCount] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
+  const [inventorySummary, setInventorySummary] = useState(null);
 
   // Feature 4: Inline quick-edit state for scanned / selected product row (Admin only)
   const [activeRowId, setActiveRowId] = useState(null);
@@ -45,6 +53,8 @@ export default function InventoryView() {
   const [inlineSaving, setInlineSaving] = useState(false);
   const [savedFlashId, setSavedFlashId] = useState(null);
   const [statusToast, setStatusToast] = useState('');
+  const [unknownBarcode, setUnknownBarcode] = useState('');
+  const [createInitialBarcode, setCreateInitialBarcode] = useState('');
   const [previewProduct, setPreviewProduct] = useState(null);
   const [batchModalProduct, setBatchModalProduct] = useState(null);
   const [batchActionBusy, setBatchActionBusy] = useState(false);
@@ -92,16 +102,29 @@ export default function InventoryView() {
     return () => clearTimeout(timer);
   }, [searchTerm]);
 
+  const loadSummary = useCallback(async () => {
+    if (!window.electronAPI?.getInventorySummary) return;
+    try {
+      const sum = await window.electronAPI.getInventorySummary();
+      if (sum) setInventorySummary(sum);
+    } catch (err) {
+      console.error('Failed to load inventory summary:', err);
+    }
+  }, []);
+
   const loadProducts = useCallback(async () => {
     if (!window.electronAPI?.getProductsPaginated) return;
     setLoading(true);
     try {
-      const res = await window.electronAPI.getProductsPaginated({
-        search: debouncedSearch,
-        page,
-        pageSize: PAGE_SIZE,
-        filter,
-      });
+      const [res] = await Promise.all([
+        window.electronAPI.getProductsPaginated({
+          search: debouncedSearch,
+          page,
+          pageSize: PAGE_SIZE,
+          filter,
+        }),
+        loadSummary(),
+      ]);
       setProducts(res.items || []);
       setTotal(res.total || 0);
       setTotalCatalog(res.totalCatalog || 0);
@@ -113,7 +136,7 @@ export default function InventoryView() {
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, page, filter]);
+  }, [debouncedSearch, page, filter, loadSummary]);
 
   useEffect(() => {
     loadProducts();
@@ -176,6 +199,7 @@ export default function InventoryView() {
           stock,
         });
         setProducts((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+        loadSummary();
         setSavedFlashId(updated.id);
         setTimeout(() => setSavedFlashId((cur) => (cur === updated.id ? null : cur)), 1600);
         setActiveRowId(null);
@@ -196,7 +220,7 @@ export default function InventoryView() {
         setInlineSaving(false);
       }
     },
-    [isAdmin, activeRowId, inlineSaving, inlineDraft, showToast, tr, t, focusScanBar]
+    [isAdmin, activeRowId, inlineSaving, inlineDraft, showToast, tr, t, focusScanBar, loadSummary]
   );
 
   // Surface a scanned barcode immediately at the top & activate inline edit (Admin)
@@ -211,6 +235,8 @@ export default function InventoryView() {
 
       const exact = await window.electronAPI.getProductByBarcode(code);
       if (exact) {
+        setUnknownBarcode('');
+        playBeep('ok');
         setProducts((prev) => {
           const rest = prev.filter((p) => p.id !== exact.id);
           return [exact, ...rest];
@@ -220,11 +246,13 @@ export default function InventoryView() {
         }
       } else {
         setActiveRowId(null);
+        setUnknownBarcode(code);
+        playBeep('error');
         showToast(
           tr(
-            `الباركود "${code}" غير موجود في المخزون`,
-            `Code-barres "${code}" introuvable dans le stock`,
-            `Barcode "${code}" not found in inventory`
+            `الباركود "${code}" غير موجود — يمكنك إنشاؤه بضغطة واحدة أعلاه`,
+            `Code-barres "${code}" introuvable — créez-le en 1 clic ci-dessus`,
+            `Barcode "${code}" not found — create it in 1 click above`
           )
         );
         focusScanBar(true);
@@ -232,6 +260,49 @@ export default function InventoryView() {
     },
     [isAdmin, activateInlineEdit, showToast, tr, focusScanBar]
   );
+
+  // Deep-link from Header Low-Stock Bell dropdown: jump straight to the clicked product & open inline edit
+  useEffect(() => {
+    const st = location.state;
+    if (!st || (!st.focusProductId && !st.focusQuery && !st.focusBarcode)) return;
+    let cancelled = false;
+    (async () => {
+      setFilter('all');
+      setUnknownBarcode('');
+      const q = st.focusBarcode || st.focusQuery || '';
+      if (q) {
+        setSearchTerm(q);
+        setDebouncedSearch(q);
+        setPage(1);
+      }
+      if (st.focusProductId && window.electronAPI?.getProductById) {
+        const prod = await window.electronAPI.getProductById(st.focusProductId);
+        if (!cancelled && prod) {
+          setProducts((prev) => [prod, ...prev.filter((p) => p.id !== prod.id)]);
+          if (isAdmin) activateInlineEdit(prod, 'stock');
+        }
+      }
+      if (!cancelled) {
+        navigate('/inventory', { replace: true, state: null });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [location.state, isAdmin, activateInlineEdit, navigate]);
+
+  const handlePrintBarcodeSticker = (e, prod) => {
+    if (e) e.stopPropagation();
+    if (!prod?.barcode) {
+      showToast(tr('هذا المنتج لا يملك باركود للطباعة', 'Cet article n’a pas de code-barres', 'Product has no barcode'));
+      return;
+    }
+    window.dispatchEvent(
+      new CustomEvent('trigger-barcode-print', {
+        detail: { data: prod, copies: 1 },
+      })
+    );
+  };
 
   // Global capture-phase HID barcode scanner + Layer-3 burst rescue inside inline numeric inputs
   const anyModalOpen = Boolean(isModalOpen || confirmConfig.isOpen || dialogConfig.isOpen || previewProduct || batchModalProduct);
@@ -505,6 +576,40 @@ export default function InventoryView() {
         )}
       </div>
 
+      {unknownBarcode && isAdmin && (
+        <div className="mb-3 px-4 py-2.5 rounded-2xl bg-red-50 dark:bg-red-500/15 border-2 border-red-300 dark:border-red-500/40 flex flex-wrap items-center justify-between gap-3 shrink-0">
+          <div className="flex items-center gap-2 text-xs font-bold text-red-700 dark:text-red-300">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span>
+              {tr('الباركود غير موجود في المخزون:', 'Code-barres introuvable :', 'Barcode not in inventory:')}{' '}
+              <strong className="font-mono px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-900/50">{unknownBarcode}</strong>
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingProduct(null);
+                setCreateInitialBarcode(unknownBarcode);
+                setUnknownBarcode('');
+                setIsModalOpen(true);
+              }}
+              className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {tr(`إنشاء « ${unknownBarcode} » الآن`, `Créer « ${unknownBarcode} » maintenant`, `Create "${unknownBarcode}" now`)}
+            </button>
+            <button
+              type="button"
+              onClick={() => setUnknownBarcode('')}
+              className="p-1 text-red-500 hover:bg-red-100 dark:hover:bg-red-500/20 rounded-lg"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {statusToast && (
         <div className="mb-3 px-4 py-2.5 rounded-xl bg-brand-50 dark:bg-brand-500/15 border border-brand-200 dark:border-brand-500/30 text-brand-700 dark:text-brand-300 text-xs font-bold shrink-0">
           {statusToast}
@@ -768,6 +873,16 @@ export default function InventoryView() {
                                 <Pin className="w-4 h-4" />
                               </button>
                             )}
+                            {p.barcode && (
+                              <button
+                                type="button"
+                                onClick={(e) => handlePrintBarcodeSticker(e, p)}
+                                className="p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 rounded-lg transition-colors"
+                                title={tr('طباعة ملصق باركود (40×30 مم)', 'Imprimer étiquette 40×30 mm', 'Print 40×30mm barcode label')}
+                              >
+                                <Printer className="w-4 h-4" />
+                              </button>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleEdit(p)}
@@ -802,16 +917,113 @@ export default function InventoryView() {
           </table>
         </div>
 
-        {/* Pagination Footer */}
-        <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-700 flex items-center justify-between bg-slate-50 dark:bg-slate-900/50 text-xs font-bold text-slate-500">
-          <span>
+        {/* Pagination + Global Totals & Zakat Footer */}
+        <div className="px-4 py-2.5 border-t border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2.5 bg-slate-50 dark:bg-slate-900/50 text-xs font-bold text-slate-500">
+          <span className="shrink-0">
             {tr(
               `عرض ${products.length} من أصل ${total.toLocaleString()} — صفحة ${page} / ${totalPages.toLocaleString()}`,
               `Affichage ${products.length} sur ${total.toLocaleString()} — Page ${page} / ${totalPages.toLocaleString()}`,
               `Showing ${products.length} of ${total.toLocaleString()} — Page ${page} / ${totalPages.toLocaleString()}`
             )}
           </span>
-          <div className="flex items-center gap-2">
+
+          {/* Middle Global Totals Strip (Admin sees Buying, Selling, Qty & Zakat; Cashier sees Qty only) */}
+          {inventorySummary && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {isAdmin && (
+                <>
+                  <div
+                    title={
+                      inventorySummary.queuedQty > 0
+                        ? tr(
+                            `المعروض: ${formatDzd(inventorySummary.activeBuying)} + دفعات FIFO: ${formatDzd(inventorySummary.queuedBuying)} ${currency}`,
+                            `Rayon : ${formatDzd(inventorySummary.activeBuying)} + Lots FIFO : ${formatDzd(inventorySummary.queuedBuying)} ${currency}`,
+                            `Active: ${formatDzd(inventorySummary.activeBuying)} + FIFO batches: ${formatDzd(inventorySummary.queuedBuying)} ${currency}`
+                          )
+                        : tr('إجمالي قيمة المخزون بسعر الشراء (الكمية > 0)', 'Valeur totale du stock au prix d’achat (Qté > 0)', 'Total stock buying value (Qty > 0)')
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center gap-1.5"
+                  >
+                    <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                      {tr('إجمالي الشراء:', 'Total Achat :', 'Buying:')}
+                    </span>
+                    <span className="font-mono font-black text-slate-700 dark:text-slate-200">
+                      {formatDzd(inventorySummary.totalBuying)} {currency}
+                    </span>
+                  </div>
+
+                  <div
+                    title={
+                      inventorySummary.queuedQty > 0
+                        ? tr(
+                            `المعروض: ${formatDzd(inventorySummary.activeSelling)} + دفعات FIFO: ${formatDzd(inventorySummary.queuedSelling)} ${currency}`,
+                            `Rayon : ${formatDzd(inventorySummary.activeSelling)} + Lots FIFO : ${formatDzd(inventorySummary.queuedSelling)} ${currency}`,
+                            `Active: ${formatDzd(inventorySummary.activeSelling)} + FIFO batches: ${formatDzd(inventorySummary.queuedSelling)} ${currency}`
+                          )
+                        : tr('إجمالي قيمة المخزون بسعر البيع (الكمية > 0)', 'Valeur totale du stock au prix de vente (Qté > 0)', 'Total stock selling value (Qty > 0)')
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 flex items-center gap-1.5"
+                  >
+                    <span className="text-[10px] uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
+                      {tr('إجمالي البيع:', 'Total Vente :', 'Selling:')}
+                    </span>
+                    <span className="font-mono font-black text-emerald-700 dark:text-emerald-300">
+                      {formatDzd(inventorySummary.totalSelling)} {currency}
+                    </span>
+                  </div>
+                </>
+              )}
+
+              <div
+                title={
+                  inventorySummary.queuedQty > 0
+                    ? tr(
+                        `المعروض: ${formatDzd(inventorySummary.activeQty)} + دفعات FIFO: ${formatDzd(inventorySummary.queuedQty)}`,
+                        `Rayon : ${formatDzd(inventorySummary.activeQty)} + Lots FIFO : ${formatDzd(inventorySummary.queuedQty)}`,
+                        `Active: ${formatDzd(inventorySummary.activeQty)} + FIFO batches: ${formatDzd(inventorySummary.queuedQty)}`
+                      )
+                    : tr('مجموع الكميات المتوفرة في المخزون', 'Quantité totale en stock (inclut lots FIFO)', 'Total units in stock (incl. FIFO batches)')
+                }
+                className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 flex items-center gap-1.5"
+              >
+                <span className="text-[10px] uppercase tracking-wider text-blue-700 dark:text-blue-400">
+                  {tr('إجمالي الكمية:', 'Qté Totale :', 'Total Qty:')}
+                </span>
+                <span className="font-mono font-black text-blue-700 dark:text-blue-300">
+                  {formatDzd(inventorySummary.totalQty)}
+                </span>
+              </div>
+
+              {isAdmin && inventorySummary.zakatPreview && (
+                <button
+                  type="button"
+                  onClick={() => navigate('/zakat')}
+                  title={tr(
+                    `تقدير الزكاة السنوية (منهج وزارة الشؤون الدينية — نصاب 85غ = ${formatDzd(inventorySummary.zakatPreview.nisabThreshold)} ${currency}). اضغط لفتح حاسبة الزكاة الكاملة.`,
+                    `Estimation Zakat annuelle MARW (Nisab 85g = ${formatDzd(inventorySummary.zakatPreview.nisabThreshold)} ${currency}). Cliquez pour ouvrir le calculateur complet.`,
+                    `Estimated annual MARW Zakat (85g Nisab = ${formatDzd(inventorySummary.zakatPreview.nisabThreshold)} ${currency}). Click to open full Zakat Calculator.`
+                  )}
+                  className={`px-2.5 py-1 rounded-lg border flex items-center gap-1.5 transition-all hover:scale-[1.02] cursor-pointer ${
+                    inventorySummary.zakatPreview.isAboveNisab
+                      ? 'bg-amber-50 dark:bg-amber-500/15 border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-300'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-amber-400'
+                  }`}
+                >
+                  <Scale className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span className="text-[10px] uppercase tracking-wider">
+                    {tr('الزكاة (2.5%):', 'Zakat (2,5%) :', 'Zakat (2.5%):')}
+                  </span>
+                  <span className="font-mono font-black">
+                    {inventorySummary.zakatPreview.isAboveNisab
+                      ? `${formatDzd(inventorySummary.zakatPreview.zakatDue)} ${currency}`
+                      : `0 ${currency} (< Nisab)`}
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               disabled={page <= 1}
@@ -907,6 +1119,21 @@ export default function InventoryView() {
 
                   {isAdmin && (
                     <div className="flex items-center gap-2">
+                      {batchModalProduct.barcode && (
+                        <button
+                          type="button"
+                          onClick={(e) =>
+                            handlePrintBarcodeSticker(e, {
+                              ...batchModalProduct,
+                              sellingPrice: batch.sellingPrice,
+                            })
+                          }
+                          className="p-2 rounded-xl text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition-colors"
+                          title={tr('طباعة ملصق بالسعر الجديد', 'Imprimer étiquette nouveau prix', 'Print label with new price')}
+                        >
+                          <Printer className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={batchActionBusy}
@@ -963,9 +1190,12 @@ export default function InventoryView() {
       <AddProductModal
         isOpen={isModalOpen}
         editingProduct={editingProduct}
+        initialBarcode={createInitialBarcode}
+        allowSaveAndNext={!editingProduct}
         onClose={() => {
           setIsModalOpen(false);
           setEditingProduct(null);
+          setCreateInitialBarcode('');
           focusScanBar(true);
         }}
         onAdd={loadProducts}

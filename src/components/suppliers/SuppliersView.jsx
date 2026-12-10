@@ -19,12 +19,16 @@ import {
   Eye,
   Pencil,
   X,
+  Printer,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import Modal from '../ui/Modal';
+import ProductThumb from '../ui/ProductThumb';
+import AddProductModal from '../inventory/AddProductModal';
 import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
+import { playBeep } from '../../utils/sound';
 
 function roundMoney(val) {
   const n = Number(val);
@@ -40,13 +44,18 @@ export default function SuppliersView() {
 
   // Modals
   const [showAddSupplier, setShowAddSupplier] = useState(false);
+  const [editingSupplier, setEditingSupplier] = useState(null);
   const [showVersementModal, setShowVersementModal] = useState(false);
   const [viewingPurchase, setViewingPurchase] = useState(null);
 
-  // Quick-Create Product mini-modal (for unknown barcodes scanned inside Facture Audit)
-  const [quickCreateBarcode, setQuickCreateBarcode] = useState(null);
-  const [quickCreateForm, setQuickCreateForm] = useState({ name: '', costPrice: '', sellingPrice: '' });
-  const [quickCreateSaving, setQuickCreateSaving] = useState(false);
+  // Full Product Create / Edit modal right inside Facture Audit (Name, Photo, Alert Threshold, Pin, Prices!)
+  const [productModalState, setProductModalState] = useState({
+    isOpen: false,
+    editingProduct: null,
+    rowKey: null,
+    initialBarcode: '',
+    initialName: '',
+  });
 
   // Versement & New Supplier forms
   const [versementAmount, setVersementAmount] = useState('');
@@ -172,6 +181,9 @@ export default function SuppliersView() {
           productId: product.id,
           productName: product.name,
           barcode: product.barcode || '',
+          imagePath: product.imagePath || '',
+          alertStock: product.alertStock ?? 5,
+          isPinned: Boolean(product.isPinned),
           mode: 'UNIT', // 'UNIT' | 'PACK'
           quantity: 1,
           unitsPerPack: 6,
@@ -199,11 +211,13 @@ export default function SuppliersView() {
 
       const exact = await window.electronAPI.getProductByBarcode(code);
       if (exact) {
+        playBeep('ok');
         addProductToFacture(exact);
         return;
       }
 
       // Unknown product alert!
+      playBeep('error');
       setUnknownBarcodeAlert(code);
       setFactureSearch('');
       setShowSearchDropdown(false);
@@ -213,7 +227,7 @@ export default function SuppliersView() {
   );
 
   // Global capture-phase HID barcode scanner inside Facture Mode
-  const modalBlockingScan = Boolean(showAddSupplier || quickCreateBarcode || dialogConfig.isOpen);
+  const modalBlockingScan = Boolean(showAddSupplier || productModalState.isOpen || dialogConfig.isOpen);
   useBarcodeScanner({
     enabled: factureMode && !modalBlockingScan,
     onScan: (code) => handleFactureBarcodeLookup(code),
@@ -287,8 +301,11 @@ export default function SuppliersView() {
         return {
           rowKey: `edit_${item.id || idx}_${Date.now()}`,
           productId: item.productId || null,
-          productName: item.productName || 'Article',
-          barcode: item.barcode || '',
+          productName: item.product?.name || item.productName || 'Article',
+          barcode: item.product?.barcode || item.barcode || '',
+          imagePath: item.product?.imagePath || '',
+          alertStock: item.product?.alertStock ?? 5,
+          isPinned: Boolean(item.product?.isPinned),
           mode: item.mode === 'PACK' ? 'PACK' : 'UNIT',
           quantity: Number(item.quantity) || 1,
           unitsPerPack: Math.max(1, Number(item.unitsPerPack) || (item.mode === 'PACK' ? 6 : 1)),
@@ -489,40 +506,93 @@ export default function SuppliersView() {
     };
   }, [factureItems, paperTotal, discount, updateStock]);
 
-  const handleQuickCreateProduct = async (e) => {
-    e.preventDefault();
-    if (!quickCreateBarcode || !quickCreateForm.name.trim() || !window.electronAPI?.createProduct) return;
-    const cost = Math.max(0, roundMoney(parseFloat(quickCreateForm.costPrice) || 0));
-    const sell = Math.max(0, roundMoney(parseFloat(quickCreateForm.sellingPrice) || 0));
-    setQuickCreateSaving(true);
-    try {
-      const created = await window.electronAPI.createProduct({
-        barcode: quickCreateBarcode,
-        name: quickCreateForm.name.trim(),
-        costPrice: cost,
-        sellingPrice: sell,
-        stock: 0, // Hard constraint: never mutate/invent stock quantity from Suppliers tab
-        alertStock: 5,
-      });
-      if (created?._duplicate && created.existing) {
-        addProductToFacture(created.existing);
-      } else {
-        addProductToFacture(created);
-      }
-      setQuickCreateBarcode(null);
-      setQuickCreateForm({ name: '', costPrice: '', sellingPrice: '' });
-      setUnknownBarcodeAlert('');
-    } catch (err) {
-      setDialogConfig({
-        isOpen: true,
-        title: t('error'),
-        message: err.message,
-        type: 'DANGER',
-        onConfirm: null,
-      });
-    } finally {
-      setQuickCreateSaving(false);
+  const openEditRowProductModal = async (row) => {
+    if (!row?.productId) return;
+    let fresh = null;
+    if (window.electronAPI?.getProductById) {
+      fresh = await window.electronAPI.getProductById(row.productId).catch(() => null);
     }
+    const targetProduct = fresh || {
+      id: row.productId,
+      name: row.productName,
+      barcode: row.barcode,
+      imagePath: row.imagePath || '',
+      costPrice: row.previousCostPrice,
+      sellingPrice: row.newSellingPrice,
+      stock: row.curStock,
+      alertStock: row.alertStock ?? 5,
+      isPinned: Boolean(row.isPinned),
+    };
+    setProductModalState({
+      isOpen: true,
+      editingProduct: targetProduct,
+      rowKey: row.rowKey,
+      initialBarcode: '',
+      initialName: '',
+    });
+  };
+
+  const handleFactureProductSaved = (savedProd) => {
+    if (!savedProd) return;
+    if (productModalState.rowKey) {
+      // Updated an existing facture row's product details (Name, Photo, Barcode, Alert Stock, Pin, Prices)
+      setFactureItems((prev) =>
+        prev.map((row) =>
+          row.rowKey === productModalState.rowKey
+            ? {
+                ...row,
+                productName: savedProd.name || row.productName,
+                barcode: savedProd.barcode || '',
+                imagePath: savedProd.imagePath || '',
+                alertStock: savedProd.alertStock ?? row.alertStock,
+                isPinned: Boolean(savedProd.isPinned),
+                currentStock: Number(savedProd.stock ?? row.currentStock),
+                previousCostPrice: roundMoney(Number(savedProd.costPrice ?? row.previousCostPrice)),
+                originalSellingPrice: roundMoney(Number(savedProd.sellingPrice ?? row.originalSellingPrice)),
+                newSellingPrice: roundMoney(Number(savedProd.sellingPrice ?? row.newSellingPrice)),
+              }
+            : row
+        )
+      );
+      window.dispatchEvent(new CustomEvent('sales-updated'));
+    } else {
+      // Newly created product -> drop straight into the facture audit table!
+      addProductToFacture(savedProd);
+      setUnknownBarcodeAlert('');
+      playBeep('ok');
+    }
+  };
+
+  const applyRowMargin = (rowKey, invoiceUnitCost, pct) => {
+    if (!Number.isFinite(invoiceUnitCost) || invoiceUnitCost <= 0) return;
+    const raw = invoiceUnitCost * (1 + pct / 100);
+    const rounded = raw >= 20 ? Math.ceil(raw / 5) * 5 : Math.ceil(raw);
+    updateFactureRow(rowKey, { newSellingPrice: rounded });
+  };
+
+  const handleRowInputKeyDown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      e.currentTarget.blur();
+      focusFactureScan();
+    }
+  };
+
+  const handlePrintFactureSticker = (row) => {
+    if (!row?.barcode) return;
+    window.dispatchEvent(
+      new CustomEvent('trigger-barcode-print', {
+        detail: {
+          data: {
+            id: row.productId,
+            name: row.productName,
+            barcode: row.barcode,
+            sellingPrice: Number(row.newSellingPrice || row.originalSellingPrice || 0),
+          },
+          copies: 1,
+        },
+      })
+    );
   };
 
   const handleSaveFacture = async () => {
@@ -644,6 +714,17 @@ export default function SuppliersView() {
     }
   };
 
+  const openSupplierModal = (supplierToEdit = null) => {
+    if (supplierToEdit) {
+      setEditingSupplier(supplierToEdit);
+      setNewSupplier({ name: supplierToEdit.name || '', phone: supplierToEdit.phone || '' });
+    } else {
+      setEditingSupplier(null);
+      setNewSupplier({ name: '', phone: '' });
+    }
+    setShowAddSupplier(true);
+  };
+
   const handleAddSupplier = async (e) => {
     if (e) e.preventDefault();
     if (newSupplier.phone && !validateAlgerianPhone(newSupplier.phone)) {
@@ -659,15 +740,25 @@ export default function SuppliersView() {
 
     if (window.electronAPI) {
       try {
-        const created = await window.electronAPI.createSupplier({
-          name: newSupplier.name.trim(),
-          phone: newSupplier.phone.trim() || null,
-        });
+        let saved;
+        if (editingSupplier && window.electronAPI.updateSupplier) {
+          saved = await window.electronAPI.updateSupplier({
+            id: editingSupplier.id,
+            name: newSupplier.name.trim(),
+            phone: newSupplier.phone.trim() || null,
+          });
+        } else {
+          saved = await window.electronAPI.createSupplier({
+            name: newSupplier.name.trim(),
+            phone: newSupplier.phone.trim() || null,
+          });
+        }
         setShowAddSupplier(false);
+        setEditingSupplier(null);
         setNewSupplier({ name: '', phone: '' });
-        await loadSuppliers(created?.id);
-        if (factureMode && created?.id) {
-          setFactureSupplierId(String(created.id));
+        await loadSuppliers(saved?.id);
+        if (factureMode && saved?.id) {
+          setFactureSupplierId(String(saved.id));
         }
       } catch (err) {
         setDialogConfig({
@@ -883,7 +974,7 @@ export default function SuppliersView() {
                 </select>
                 <button
                   type="button"
-                  onClick={() => setShowAddSupplier(true)}
+                  onClick={() => openSupplierModal(null)}
                   title={t('new_supplier')}
                   className="px-2.5 py-2 rounded-xl bg-brand-500/10 text-brand-600 dark:text-brand-400 hover:bg-brand-500 hover:text-white transition-colors"
                 >
@@ -1008,8 +1099,8 @@ export default function SuppliersView() {
               F4
             </kbd>
 
-            {showSearchDropdown && factureSearchResults.length > 0 && (
-              <div className="absolute top-full start-0 end-0 mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl z-40 max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700">
+            {showSearchDropdown && (
+              <div className="absolute top-full start-0 end-0 mt-1 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl z-40 max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-700">
                 {factureSearchResults.map((prod) => (
                   <button
                     key={prod.id}
@@ -1017,9 +1108,12 @@ export default function SuppliersView() {
                     onClick={() => addProductToFacture(prod)}
                     className="w-full px-4 py-2.5 text-start hover:bg-brand-50 dark:hover:bg-brand-500/10 flex items-center justify-between gap-3 transition-colors"
                   >
-                    <div className="min-w-0">
-                      <p className="font-bold text-slate-800 dark:text-white text-sm truncate">{prod.name}</p>
-                      <p className="text-[11px] font-mono text-slate-400">{prod.barcode || '---'}</p>
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <ProductThumb imagePath={prod.imagePath} name={prod.name} size="sm" />
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-800 dark:text-white text-sm truncate">{prod.name}</p>
+                        <p className="text-[11px] font-mono text-slate-400">{prod.barcode || '---'}</p>
+                      </div>
                     </div>
                     <div className="flex items-center gap-4 shrink-0 font-mono text-xs">
                       <div className="text-end">
@@ -1037,11 +1131,36 @@ export default function SuppliersView() {
                     </div>
                   </button>
                 ))}
+                {factureSearch.trim().length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const raw = factureSearch.trim();
+                      const isNumericCode = /^\d{4,}$/.test(normalizeScannedBarcode(raw, { minLengthForSearch: 4 }));
+                      setShowSearchDropdown(false);
+                      setProductModalState({
+                        isOpen: true,
+                        editingProduct: null,
+                        rowKey: null,
+                        initialBarcode: isNumericCode ? normalizeScannedBarcode(raw) : '',
+                        initialName: isNumericCode ? '' : raw,
+                      });
+                    }}
+                    className="w-full px-4 py-3 text-start bg-brand-50/70 dark:bg-brand-500/10 hover:bg-brand-100 dark:hover:bg-brand-500/20 text-brand-700 dark:text-brand-300 font-black text-xs flex items-center gap-2 transition-colors"
+                  >
+                    <Plus className="w-4 h-4 shrink-0" />
+                    {tr(
+                      `إنشاء منتج جديد « ${factureSearch.trim()} » (الاسم، الصورة، التنبيه...) وإضافته للفاتورة`,
+                      `Créer un nouvel article « ${factureSearch.trim()} » (nom, photo, seuil…) et l’ajouter`,
+                      `Create new product "${factureSearch.trim()}" (name, photo, alert…) & add to facture`
+                    )}
+                  </button>
+                )}
               </div>
             )}
           </div>
 
-          {/* Immediate Unknown Product Alert + 1-Click Quick-Create */}
+          {/* Immediate Unknown Product Alert + 1-Click Full Product Creation */}
           {unknownBarcodeAlert && (
             <div className="px-4 py-3 rounded-2xl bg-red-50 dark:bg-red-500/15 border-2 border-red-300 dark:border-red-500/40 flex flex-wrap items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 text-red-700 dark:text-red-300">
@@ -1057,13 +1176,18 @@ export default function SuppliersView() {
                 <button
                   type="button"
                   onClick={() => {
-                    setQuickCreateBarcode(unknownBarcodeAlert);
-                    setQuickCreateForm({ name: '', costPrice: '', sellingPrice: '' });
+                    setProductModalState({
+                      isOpen: true,
+                      editingProduct: null,
+                      rowKey: null,
+                      initialBarcode: unknownBarcodeAlert,
+                      initialName: '',
+                    });
                   }}
                   className="px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-black flex items-center gap-1.5 shadow-sm"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  {tr('إنشاء هذا المنتج وإضافته للفاتورة', 'Créer cet article (stock 0)', 'Create product now')}
+                  {tr('إنشاء المنتج (الاسم، الصورة، التنبيه...) وإضافته للفاتورة', 'Créer l’article (nom, photo, seuil…) & ajouter', 'Create product (name, photo, alert…) & add')}
                 </button>
                 <button
                   type="button"
@@ -1107,14 +1231,21 @@ export default function SuppliersView() {
                         : 'hover:bg-slate-50 dark:hover:bg-slate-700/20'
                     }`}
                   >
-                    <td className="p-3 max-w-[200px]">
-                      <p className="font-bold text-slate-800 dark:text-white truncate text-xs">{row.productName}</p>
-                      <p className="text-[10px] font-mono text-slate-400">
-                        {row.barcode || '---'} · {tr('مخزون:', 'Stock:', 'Stock:')}{' '}
-                        <strong className={row.curStock > 0 ? 'text-slate-600 dark:text-slate-300' : 'text-amber-600'}>
-                          {row.curStock}
-                        </strong>
-                      </p>
+                    <td className="p-3 max-w-[230px]">
+                      <div className="flex items-center gap-2.5">
+                        <ProductThumb imagePath={row.imagePath} name={row.productName} size="sm" />
+                        <div className="min-w-0 flex-1">
+                          <p className="font-bold text-slate-800 dark:text-white truncate text-xs">{row.productName}</p>
+                          <p className="text-[10px] font-mono text-slate-400">
+                            {row.barcode || '---'} · {tr('مخزون:', 'Stock:', 'Stock:')}{' '}
+                            <strong className={row.curStock > 0 ? 'text-slate-600 dark:text-slate-300' : 'text-amber-600'}>
+                              {row.curStock}
+                            </strong>
+                            {' · '}
+                            {tr('تنبيه:', 'Seuil:', 'Min:')} {row.alertStock ?? 5}
+                          </p>
+                        </div>
+                      </div>
                     </td>
 
                     {/* Unit vs Pack / Carton Mode */}
@@ -1153,6 +1284,7 @@ export default function SuppliersView() {
                               type="number"
                               min="1"
                               value={row.unitsPerPack}
+                              onKeyDown={handleRowInputKeyDown}
                               onChange={(e) =>
                                 updateFactureRow(row.rowKey, { unitsPerPack: Math.max(1, parseFloat(e.target.value) || 1) })
                               }
@@ -1173,6 +1305,7 @@ export default function SuppliersView() {
                         min="0.01"
                         value={row.quantity}
                         onFocus={(e) => e.target.select()}
+                        onKeyDown={handleRowInputKeyDown}
                         onChange={(e) => updateFactureRow(row.rowKey, { quantity: e.target.value })}
                         className="w-16 text-center py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-black outline-none focus:border-brand-500"
                       />
@@ -1200,6 +1333,7 @@ export default function SuppliersView() {
                           min="0"
                           value={row.invoiceLinePrice}
                           onFocus={(e) => e.target.select()}
+                          onKeyDown={handleRowInputKeyDown}
                           onChange={(e) => updateFactureRow(row.rowKey, { invoiceLinePrice: e.target.value })}
                           className={`w-24 text-center py-1.5 rounded-xl border-2 font-mono font-black outline-none ${
                             row.unitDelta > 0.001
@@ -1245,7 +1379,7 @@ export default function SuppliersView() {
                       )}
                     </td>
 
-                    {/* Inline Selling Price + Margin Guardrail */}
+                    {/* Inline Selling Price + Margin Guardrail & Quick Presets */}
                     <td className="p-2.5 text-center">
                       <div className="inline-flex flex-col items-center">
                         <input
@@ -1255,6 +1389,7 @@ export default function SuppliersView() {
                           min="0"
                           value={row.newSellingPrice}
                           onFocus={(e) => e.target.select()}
+                          onKeyDown={handleRowInputKeyDown}
                           onChange={(e) => updateFactureRow(row.rowKey, { newSellingPrice: e.target.value })}
                           className={`w-24 text-center py-1.5 rounded-xl border-2 font-mono font-black outline-none ${
                             row.isLoss
@@ -1275,6 +1410,20 @@ export default function SuppliersView() {
                             ? tr('⚠ خسارة!', '⚠ Perte !', '⚠ Loss!')
                             : `${tr('هامش', 'Marge', 'Margin')} +${row.marginPct}%`}
                         </span>
+                        {row.invoiceUnitCost > 0 && (
+                          <div className="flex items-center gap-0.5 mt-1">
+                            {[15, 20, 25].map((pct) => (
+                              <button
+                                key={pct}
+                                type="button"
+                                onClick={() => applyRowMargin(row.rowKey, row.invoiceUnitCost, pct)}
+                                className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-brand-500 hover:text-white text-[9px] font-black text-slate-500 dark:text-slate-300 transition-colors"
+                              >
+                                +{pct}%
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </td>
 
@@ -1344,13 +1493,35 @@ export default function SuppliersView() {
                     </td>
 
                     <td className="p-2 text-center">
-                      <button
-                        type="button"
-                        onClick={() => removeFactureRow(row.rowKey)}
-                        className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center justify-center gap-1">
+                        {row.productId && (
+                          <button
+                            type="button"
+                            onClick={() => openEditRowProductModal(row)}
+                            title={tr('تعديل بطاقة المنتج (الاسم، الصورة، التنبيه...)', 'Modifier fiche article (nom, photo, seuil…)', 'Edit product details (name, photo, alert…)')}
+                            className="p-1.5 text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/10 rounded-lg transition-colors"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        {row.barcode && (
+                          <button
+                            type="button"
+                            onClick={() => handlePrintFactureSticker(row)}
+                            title={tr('طباعة ملصق باركود (40×30 مم)', 'Imprimer étiquette 40×30 mm', 'Print 40×30mm label')}
+                            className="p-1.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 rounded-lg transition-colors"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => removeFactureRow(row.rowKey)}
+                          className="p-1.5 text-red-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-lg transition-colors"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -1497,82 +1668,36 @@ export default function SuppliersView() {
           </div>
         </div>
 
-        {/* 1-Click Quick-Create Product Mini-Modal (stock=0) */}
-        <Modal
-          isOpen={!!quickCreateBarcode}
-          onClose={() => setQuickCreateBarcode(null)}
-          title={tr('إنشاء منتج جديد من الفاتورة', 'Créer un article depuis la facture', 'Quick-Create Product')}
-          size="sm"
-        >
-          <form onSubmit={handleQuickCreateProduct} className="space-y-3.5">
-            <div className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 font-mono text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center justify-between">
-              <span>{t('barcode')}</span>
-              <span className="text-brand-600 dark:text-brand-400">{quickCreateBarcode}</span>
-            </div>
-            <div>
-              <label className="block text-xs font-bold text-slate-500 mb-1">{t('product_name')} *</label>
-              <input
-                required
-                autoFocus
-                type="text"
-                value={quickCreateForm.name}
-                onChange={(e) => setQuickCreateForm((f) => ({ ...f, name: e.target.value }))}
-                placeholder={tr('اسم المنتج...', 'Nom de l’article...', 'Product name...')}
-                className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-sm font-bold outline-none focus:border-brand-500"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-500 mb-1">
-                  {t('buying_price')} ({currency}) *
-                </label>
-                <input
-                  required
-                  type="number"
-                  step="any"
-                  min="0"
-                  value={quickCreateForm.costPrice}
-                  onChange={(e) => setQuickCreateForm((f) => ({ ...f, costPrice: e.target.value }))}
-                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-sm font-mono font-bold outline-none focus:border-brand-500"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-500 mb-1">
-                  {t('selling_price')} ({currency}) *
-                </label>
-                <input
-                  required
-                  type="number"
-                  step="any"
-                  min="0"
-                  value={quickCreateForm.sellingPrice}
-                  onChange={(e) => setQuickCreateForm((f) => ({ ...f, sellingPrice: e.target.value }))}
-                  className="w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-3 text-sm font-mono font-bold outline-none focus:border-brand-500"
-                />
-              </div>
-            </div>
-            <p className="text-[11px] text-amber-600 dark:text-amber-400 font-bold">
-              {tr(
-                'سيتم إنشاء المنتج بكمية مخزون 0 — يمكنك ضبط الكمية من تبويب المخزون.',
-                'L’article sera créé avec un stock de 0 (ajustable depuis l’onglet Stock).',
-                'Product will be created with stock = 0 (update quantity from Inventory).'
-              )}
-            </p>
-            <button
-              type="submit"
-              disabled={quickCreateSaving}
-              className="w-full bg-brand-500 hover:bg-brand-600 text-white font-black py-3 rounded-xl shadow-md active:scale-95 transition-all"
-            >
-              {tr('إنشاء وإضافة للفاتورة', 'Créer & Ajouter à la facture', 'Create & Add to Facture')}
-            </button>
-          </form>
-        </Modal>
+        {/* Full Product Create / Edit Modal right inside Facture Audit (Name, Photo, Alert Threshold, Pin, Prices!) */}
+        <AddProductModal
+          isOpen={productModalState.isOpen}
+          editingProduct={productModalState.editingProduct}
+          initialBarcode={productModalState.initialBarcode}
+          initialName={productModalState.initialName}
+          stockHint={
+            !productModalState.editingProduct
+              ? tr(
+                  'ملاحظة: عند حفظ الفاتورة سيتم إضافة كمية الفاتورة تلقائياً إلى هذا المخزون.',
+                  'Astuce : laisser à 0 — l’enregistrement de la facture ajoutera automatiquement la quantité achetée.',
+                  'Tip: leave at 0 — saving the facture will automatically add the purchased stock.'
+                )
+              : ''
+          }
+          onClose={() => {
+            setProductModalState({ isOpen: false, editingProduct: null, rowKey: null, initialBarcode: '', initialName: '' });
+            focusFactureScan();
+          }}
+          onSaved={handleFactureProductSaved}
+        />
 
-        {/* Quick-Create Supplier Modal inside Facture mode */}
+        {/* Quick-Create / Edit Supplier Modal inside Facture mode */}
         <Modal
           isOpen={showAddSupplier}
-          onClose={() => setShowAddSupplier(false)}
-          title={t('new_supplier')}
+          onClose={() => {
+            setShowAddSupplier(false);
+            setEditingSupplier(null);
+          }}
+          title={editingSupplier ? tr('تعديل المورد', 'Modifier le fournisseur', 'Edit Supplier') : t('new_supplier')}
           size="sm"
         >
           <form onSubmit={handleAddSupplier} className="space-y-4">
@@ -1641,7 +1766,7 @@ export default function SuppliersView() {
           </button>
           <button
             type="button"
-            onClick={() => setShowAddSupplier(true)}
+            onClick={() => openSupplierModal(null)}
             className="bg-brand-500 hover:bg-brand-600 text-white px-4 py-2.5 rounded-xl font-bold shadow-md transition-colors flex items-center gap-2"
           >
             <Plus className="w-5 h-5" />
@@ -1708,13 +1833,23 @@ export default function SuppliersView() {
                 <div className="min-w-0 flex-1">
                   <div className="flex justify-between items-center">
                     <h2 className="text-lg font-bold text-slate-800 dark:text-white truncate">{selectedSupplier.name}</h2>
-                    <button
-                      type="button"
-                      onClick={handleDeleteSupplier}
-                      className="p-1.5 text-red-300 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => openSupplierModal(selectedSupplier)}
+                        title={tr('تعديل المورد', 'Modifier le fournisseur', 'Edit Supplier')}
+                        className="p-1.5 text-blue-500 hover:bg-blue-50 dark:hover:bg-blue-500/10 rounded-lg transition-all"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleDeleteSupplier}
+                        className="p-1.5 text-red-300 hover:text-red-600 hover:bg-red-50 rounded-lg transition-all"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{t('unpaid_purchases')}:</span>
@@ -2034,9 +2169,20 @@ export default function SuppliersView() {
             <h4 className="font-bold text-slate-800 dark:text-white text-lg">{selectedSupplier?.name}</h4>
           </div>
           <div>
-            <label className="block text-xs font-bold text-slate-500 mb-2 uppercase tracking-wider">
-              {tr('المبلغ المدفوع', 'Montant versé', 'Amount Paid')} ({currency})
-            </label>
+            <div className="flex items-center justify-between mb-2">
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">
+                {tr('المبلغ المدفوع', 'Montant versé', 'Amount Paid')} ({currency})
+              </label>
+              {selectedSupplier?.totalUnpaid > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setVersementAmount(String(selectedSupplier.totalUnpaid))}
+                  className="px-2.5 py-1 rounded-lg bg-green-50 dark:bg-green-500/15 hover:bg-green-500 hover:text-white text-green-700 dark:text-green-300 text-[11px] font-black transition-colors"
+                >
+                  {tr(`تسديد الكل (${selectedSupplier.totalUnpaid.toLocaleString()})`, `Tout solder (${selectedSupplier.totalUnpaid.toLocaleString()})`, `Pay Full (${selectedSupplier.totalUnpaid.toLocaleString()})`)}
+                </button>
+              )}
+            </div>
             <input
               autoFocus
               type="number"
@@ -2052,11 +2198,14 @@ export default function SuppliersView() {
         </div>
       </Modal>
 
-      {/* Add Supplier Modal */}
+      {/* Add / Edit Supplier Modal */}
       <Modal
         isOpen={showAddSupplier}
-        onClose={() => setShowAddSupplier(false)}
-        title={t('new_supplier')}
+        onClose={() => {
+          setShowAddSupplier(false);
+          setEditingSupplier(null);
+        }}
+        title={editingSupplier ? tr('تعديل المورد', 'Modifier le fournisseur', 'Edit Supplier') : t('new_supplier')}
         size="sm"
       >
         <form onSubmit={handleAddSupplier} className="space-y-4">

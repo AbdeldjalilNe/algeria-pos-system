@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { useAppContext } from '../../context/AppProvider';
+import { formatDzd, NISAB_GOLD_GRAMS } from '../../utils/zakat';
 
 export default function PrintTemplate() {
   const { storeSettings, lang, tr, currency, locale } = useAppContext();
@@ -86,23 +87,54 @@ export default function PrintTemplate() {
       }, 140);
     };
 
+    const handleCreditPrintEvent = (e) => {
+      const data = e.detail?.data || null;
+      if (!data) return;
+      handlePrintEvent({ detail: { data: { ...data, _receiptKind: 'CREDIT_STATEMENT' }, notifyOnSuccess: true } });
+    };
+
+    const handleZakatPrintEvent = (e) => {
+      const data = e.detail?.data || null;
+      if (!data) return;
+      handlePrintEvent({ detail: { data: { ...data, _receiptKind: 'ZAKAT_SUMMARY' }, notifyOnSuccess: true } });
+    };
+
     window.addEventListener('trigger-print', handlePrintEvent);
-    return () => window.removeEventListener('trigger-print', handlePrintEvent);
+    window.addEventListener('trigger-credit-receipt', handleCreditPrintEvent);
+    window.addEventListener('trigger-zakat-receipt', handleZakatPrintEvent);
+    return () => {
+      window.removeEventListener('trigger-print', handlePrintEvent);
+      window.removeEventListener('trigger-credit-receipt', handleCreditPrintEvent);
+      window.removeEventListener('trigger-zakat-receipt', handleZakatPrintEvent);
+    };
   }, []);
 
   const is80mm = (storeSettings?.printerType || '80mm') === '80mm';
   const widthCss = is80mm ? '80mm' : '58mm';
 
   const {
+    _receiptKind = 'SALE',
     items = [],
     totalAmount = 0,
+    paidAmount = null,
+    discountAmount = 0,
     id = '000',
     createdAt = new Date(),
     customer = null,
     paymentType = 'CASH',
     receivedAmount = null,
     changeAmount = null,
+    creditStatement = null,
+    zakatSummary = null,
   } = printData || {};
+  const isSplitCredit =
+    paymentType === 'CREDIT' &&
+    paidAmount !== null &&
+    Number(paidAmount) > 0 &&
+    Number(paidAmount) < Number(totalAmount || 0);
+  const creditRemaining = isSplitCredit
+    ? Math.max(0, Math.round((Number(totalAmount || 0) - Number(paidAmount || 0)) * 100) / 100)
+    : 0;
 
   return (
     <>
@@ -146,88 +178,263 @@ export default function PrintTemplate() {
             </div>
           </div>
 
-          {/* Customer Info */}
-          {customer && (
-            <div className="mb-3 text-xs border-b border-dashed border-black pb-2">
-              <p>
-                {tr('الزبون:', 'Client :', 'Customer:')} {customer.name}
-              </p>
-              <p>
-                {tr('الدفع:', 'Mode :', 'Mode:')}{' '}
-                {paymentType === 'CASH' ? tr('نقداً', 'Espèces', 'Cash') : tr('كريدي', 'Crédit', 'Credit')}
-              </p>
-            </div>
-          )}
+          {/* Zakat Annual Summary Slip Mode (MARW Algeria 85g / 2.5%) */}
+          {_receiptKind === 'ZAKAT_SUMMARY' && zakatSummary ? (
+            <div className="space-y-1.5 mb-3 text-[11px]">
+              <div className="text-center font-bold border-b border-dashed border-black pb-2">
+                <div>{tr('ملخص زكاة عروض التجارة', 'BILAN ZAKAT AL-MAL', 'BUSINESS ZAKAT SUMMARY')}</div>
+                <div className="text-[10px] font-normal mt-0.5">
+                  {tr('منهج وزارة الشؤون الدينية (85غ ذهب / 2.5%)', 'Réf. MARW Algérie (85g Or / 2,5%)', 'MARW Algeria (85g Gold / 2.5%)')}
+                </div>
+                {(zakatSummary.hijriYear || zakatSummary.gregorianYear) && (
+                  <div className="text-[10px] mt-0.5">
+                    {[zakatSummary.hijriYear, zakatSummary.gregorianYear].filter(Boolean).join(' — ')}
+                  </div>
+                )}
+              </div>
 
-          {/* Items Table */}
-          <table className="w-full text-start mb-3">
-            <thead>
-              <tr className="border-b border-black text-[10px]">
-                <th className="py-1 text-start">{tr('المنتج', 'Désignation', 'Item')}</th>
-                <th className="py-1 text-center">{tr('الكمية', 'Qté', 'Qty')}</th>
-                <th className="py-1 text-end">{tr('المجموع', 'Total', 'Total')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item, idx) => (
-                <tr key={idx} className="border-b border-dashed border-black/20">
-                  <td className="py-1.5 pe-2">
-                    <span className={`block font-bold truncate ${is80mm ? 'max-w-[40mm]' : 'max-w-[26mm]'}`}>
-                      {item.product?.name || item.productName || tr('منتج', 'Article', 'Product')}
-                    </span>
-                    <span className="text-[10px]">
-                      {Number(item.unitPrice || 0).toLocaleString()} {currency}
-                    </span>
-                  </td>
-                  <td className="py-1.5 text-center align-top">{item.quantity}</td>
-                  <td className="py-1.5 text-end align-top font-bold">{Number(item.subtotal || 0).toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+              <div className="space-y-1 border-b border-dashed border-black pb-2 text-[10px]">
+                <div className="flex justify-between gap-2">
+                  <span>{tr('مرجع النصاب:', 'Réf. Nisab :', 'Nisab Ref:')}</span>
+                  <span className="font-bold text-end">
+                    {zakatSummary.useCustomNisab
+                      ? `${formatDzd(zakatSummary.nisabThreshold)} ${currency}`
+                      : `${NISAB_GOLD_GRAMS}g x ${formatDzd(zakatSummary.goldPricePerGram)}`}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('قيمة النصاب:', 'Seuil Nisab :', 'Nisab Limit:')}</span>
+                  <span className="font-bold">
+                    {formatDzd(zakatSummary.nisabThreshold)} {currency}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('تقييم المخزون:', 'Valorisation :', 'Valuation:')}</span>
+                  <span className="font-bold">
+                    {zakatSummary.valuationMode === 'buying'
+                      ? tr('سعر الشراء', 'Prix Achat', 'Buying Price')
+                      : tr('سعر السوق/البيع', 'Prix Marché/Vente', 'Market/Selling')}
+                  </span>
+                </div>
+              </div>
 
-          {/* Totals */}
-          <div className="space-y-1 mb-4">
-            <div className="flex justify-between font-bold text-sm">
-              <span>{tr('الإجمالي', 'TOTAL', 'TOTAL')}</span>
-              <span>
-                {Number(totalAmount || 0).toLocaleString()} {currency}
-              </span>
-            </div>
-            {storeSettings?.enableTva && storeSettings.tva > 0 && (
-              <div className="flex justify-between text-[10px]">
-                <span>TVA ({storeSettings.tva}%)</span>
+              <div className="space-y-1 border-b border-dashed border-black pb-2">
+                <div className="flex justify-between gap-2">
+                  <span>{tr('قيمة البضاعة:', 'Stock Marchand.:', 'Stock Value:')}</span>
+                  <span className="font-bold">
+                    {formatDzd(zakatSummary.stockValue)} {currency}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('النقود / CCP:', 'Cash / CCP:', 'Cash / Bank:')}</span>
+                  <span className="font-bold">
+                    {formatDzd(zakatSummary.cashAndBank)} {currency}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('الديون المرجوة:', 'Créances recouv.:', 'Collect. Credits:')}</span>
+                  <span className="font-bold">
+                    {formatDzd(zakatSummary.collectableCredits)} {currency}
+                  </span>
+                </div>
+                {Number(zakatSummary.doubtfulCredits || 0) > 0 && (
+                  <div className="flex justify-between gap-2 text-[10px]">
+                    <span>{tr('مشكوك فيها (مستثناة):', 'Douteuses (excl.):', 'Doubtful (excl.):')}</span>
+                    <span>-{formatDzd(zakatSummary.doubtfulCredits)} {currency}</span>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2">
+                  <span>{tr('الديون المخصومة:', 'Dettes déduites:', 'Deducted Debts:')}</span>
+                  <span className="font-bold">
+                    {zakatSummary.deductDebtsEnabled
+                      ? `-${formatDzd(zakatSummary.totalDeductions)} ${currency}`
+                      : tr('غير مخصومة', 'Désactivé', 'Disabled')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1 border-b border-black pb-2">
+                <div className="flex justify-between gap-2 font-bold">
+                  <span>{tr('الوعاء الزكوي:', 'Assiette Nette :', 'Net Wealth:')}</span>
+                  <span>
+                    {formatDzd(zakatSummary.netZakatableWealth)} {currency}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2 text-[10px]">
+                  <span>{tr('حالة النصاب:', 'Statut Nisab :', 'Nisab Status:')}</span>
+                  <span className="font-bold">
+                    {zakatSummary.isAboveNisab
+                      ? tr('بلغ النصاب', 'ATTEINT', 'ABOVE NISAB')
+                      : tr('دون النصاب', 'SOUS LE NISAB', 'BELOW NISAB')}
+                  </span>
+                </div>
+              </div>
+
+              <div className="flex justify-between items-baseline gap-2 font-bold text-sm pt-1">
+                <span>{tr('الزكاة الواجبة (2.5%):', 'ZAKAT DUE (2,5%):', 'ZAKAT DUE (2.5%):')}</span>
                 <span>
-                  {(() => {
-                    const itemsSub = items.reduce(
-                      (s, it) => s + Number(it.subtotal ?? Number(it.unitPrice || 0) * Number(it.quantity || 0)),
-                      0
-                    );
-                    const diff = Math.round((Number(totalAmount || 0) - itemsSub) * 100) / 100;
-                    const tvaVal = diff > 0 ? diff : Math.round(((itemsSub * Number(storeSettings.tva)) / 100) * 100) / 100;
-                    return tvaVal.toLocaleString();
-                  })()}{' '}
-                  {currency}
+                  {formatDzd(zakatSummary.zakatDue)} {currency}
                 </span>
               </div>
-            )}
-            {receivedAmount !== null && receivedAmount > 0 && (
-              <>
-                <div className="flex justify-between text-[11px]">
-                  <span>{tr('المستلم', 'Reçu', 'Received')}</span>
+
+              <p className="text-[9px] text-center pt-2 leading-tight">
+                {tr(
+                  'منهج وزارة الشؤون الدينية والأوقاف (85غ ذهب / 2.5%) — استشر إماماً للحالات الخاصة.',
+                  'Conforme MARW Algérie (85g or / 2,5%) — vérifiez tout cas particulier auprès d’un imam.',
+                  'MARW Algeria standard (85g gold / 2.5%) — verify special cases with an imam.'
+                )}
+              </p>
+            </div>
+          ) : _receiptKind === 'CREDIT_STATEMENT' && creditStatement ? (
+            <div className="space-y-2 mb-4 text-xs">
+              <div className="text-center font-bold border-b border-dashed border-black pb-2">
+                {creditStatement.title || tr('وصل تسديد / رصيد الكريدي', 'REÇU VERSEMENT / CRÉDIT', 'CREDIT / PAYMENT RECEIPT')}
+              </div>
+              <div className="space-y-1 border-b border-dashed border-black pb-2">
+                <p>
+                  <strong>{tr('الزبون:', 'Client :', 'Customer:')}</strong> {creditStatement.customerName}
+                </p>
+                {creditStatement.customerNumber && (
+                  <p>
+                    <strong>{tr('الرقم:', 'N° :', 'ID:')}</strong> #{creditStatement.customerNumber}
+                  </p>
+                )}
+                {creditStatement.customerPhone && (
+                  <p>
+                    <strong>{tr('الهاتف:', 'Tél :', 'Phone:')}</strong> {creditStatement.customerPhone}
+                  </p>
+                )}
+              </div>
+              {Number(creditStatement.lastPaymentAmount || 0) > 0 && (
+                <div className="flex justify-between font-bold">
+                  <span>{tr('المبلغ المسدّد:', 'Versement reçu :', 'Payment received:')}</span>
                   <span>
-                    {Number(receivedAmount).toLocaleString()} {currency}
+                    {Number(creditStatement.lastPaymentAmount).toLocaleString()} {currency}
                   </span>
                 </div>
-                <div className="flex justify-between text-[11px] font-bold">
-                  <span>{tr('الباقي', 'Rendu', 'Change')}</span>
+              )}
+              {creditStatement.note && <p className="text-[10px] italic">{creditStatement.note}</p>}
+              <div className="flex justify-between font-bold text-sm border-t border-black pt-2">
+                <span>{tr('الرصيد المتبقي:', 'RESTE À PAYER :', 'REMAINING DEBT:')}</span>
+                <span>
+                  {Number(creditStatement.remainingDebt || 0).toLocaleString()} {currency}
+                </span>
+              </div>
+            </div>
+          ) : (
+            <>
+              {/* Customer Info */}
+              {customer && (
+                <div className="mb-3 text-xs border-b border-dashed border-black pb-2">
+                  <p>
+                    {tr('الزبون:', 'Client :', 'Customer:')} {customer.name}
+                  </p>
+                  <p>
+                    {tr('الدفع:', 'Mode :', 'Mode:')}{' '}
+                    {isSplitCredit
+                      ? tr('نقداً + كريدي', 'Espèces + Crédit', 'Cash + Credit')
+                      : paymentType === 'CASH'
+                      ? tr('نقداً', 'Espèces', 'Cash')
+                      : tr('كريدي', 'Crédit', 'Credit')}
+                  </p>
+                </div>
+              )}
+
+              {/* Items Table */}
+              <table className="w-full text-start mb-3">
+                <thead>
+                  <tr className="border-b border-black text-[10px]">
+                    <th className="py-1 text-start">{tr('المنتج', 'Désignation', 'Item')}</th>
+                    <th className="py-1 text-center">{tr('الكمية', 'Qté', 'Qty')}</th>
+                    <th className="py-1 text-end">{tr('المجموع', 'Total', 'Total')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((item, idx) => (
+                    <tr key={idx} className="border-b border-dashed border-black/20">
+                      <td className="py-1.5 pe-2">
+                        <span className={`block font-bold truncate ${is80mm ? 'max-w-[40mm]' : 'max-w-[26mm]'}`}>
+                          {item.product?.name || item.productName || tr('منتج', 'Article', 'Product')}
+                        </span>
+                        <span className="text-[10px]">
+                          {Number(item.unitPrice || 0).toLocaleString()} {currency}
+                        </span>
+                      </td>
+                      <td className="py-1.5 text-center align-top">{item.quantity}</td>
+                      <td className="py-1.5 text-end align-top font-bold">{Number(item.subtotal || 0).toLocaleString()}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+
+              {/* Totals */}
+              <div className="space-y-1 mb-4">
+                {Number(discountAmount) > 0 && (
+                  <div className="flex justify-between text-[11px]">
+                    <span>{tr('تخفيض', 'Remise', 'Discount')}</span>
+                    <span>
+                      -{Number(discountAmount).toLocaleString()} {currency}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between font-bold text-sm">
+                  <span>{tr('الإجمالي', 'TOTAL', 'TOTAL')}</span>
                   <span>
-                    {Number(changeAmount || 0).toLocaleString()} {currency}
+                    {Number(totalAmount || 0).toLocaleString()} {currency}
                   </span>
                 </div>
-              </>
-            )}
-          </div>
+                {storeSettings?.enableTva && storeSettings.tva > 0 && (
+                  <div className="flex justify-between text-[10px]">
+                    <span>TVA ({storeSettings.tva}%)</span>
+                    <span>
+                      {(() => {
+                        const itemsSub = items.reduce(
+                          (s, it) => s + Number(it.subtotal ?? Number(it.unitPrice || 0) * Number(it.quantity || 0)),
+                          0
+                        );
+                        const diff = Math.round((Number(totalAmount || 0) - itemsSub) * 100) / 100;
+                        const tvaVal = diff > 0 ? diff : Math.round(((itemsSub * Number(storeSettings.tva)) / 100) * 100) / 100;
+                        return tvaVal.toLocaleString();
+                      })()}{' '}
+                      {currency}
+                    </span>
+                  </div>
+                )}
+                {isSplitCredit && (
+                  <>
+                    <div className="flex justify-between text-[11px]">
+                      <span>{tr('المدفوع نقداً', 'Payé espèces', 'Paid Cash')}</span>
+                      <span>
+                        {Number(paidAmount).toLocaleString()} {currency}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-[11px] font-bold">
+                      <span>{tr('المتبقي كريدي', 'Reste crédit', 'Added to Credit')}</span>
+                      <span>
+                        {creditRemaining.toLocaleString()} {currency}
+                      </span>
+                    </div>
+                  </>
+                )}
+                {receivedAmount !== null && receivedAmount > 0 && (
+                  <>
+                    <div className="flex justify-between text-[11px]">
+                      <span>{tr('المستلم', 'Reçu', 'Received')}</span>
+                      <span>
+                        {Number(receivedAmount).toLocaleString()} {currency}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-[11px] font-bold">
+                      <span>{tr('الباقي', 'Rendu', 'Change')}</span>
+                      <span>
+                        {Number(changeAmount || 0).toLocaleString()} {currency}
+                      </span>
+                    </div>
+                  </>
+                )}
+              </div>
+            </>
+          )}
 
           {/* Footer */}
           <div className="text-center pt-3 border-t border-dashed border-black">

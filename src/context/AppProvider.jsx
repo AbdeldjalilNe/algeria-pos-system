@@ -11,6 +11,7 @@ const DICT = {
   customers: { ar: 'الزبائن والكريدي', fr: 'Clients & Crédit', en: 'Customers & Credit' },
   suppliers: { ar: 'الموردون والمشتريات', fr: 'Fournisseurs & Achats', en: 'Suppliers & Purchases' },
   reports: { ar: 'التقارير', fr: 'Rapports', en: 'Reports' },
+  zakat: { ar: 'حاسبة الزكاة', fr: 'Zakat (2,5%)', en: 'Zakat Calculator' },
   sales_history: { ar: 'سجل المبيعات', fr: 'Historique des ventes', en: 'Sales History' },
   settings: { ar: 'الإعدادات', fr: 'Paramètres', en: 'Settings' },
   barcodes: { ar: 'طباعة الباركود', fr: 'Étiquettes Code-barres', en: 'Barcodes' },

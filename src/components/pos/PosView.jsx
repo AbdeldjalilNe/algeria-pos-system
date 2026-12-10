@@ -20,13 +20,28 @@ import {
   List,
   LayoutGrid,
   Maximize2,
+  ScanLine,
+  Zap,
+  Pencil,
+  Percent,
+  Plus,
+  X,
+  CopyPlus,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ConfirmDialog from '../ui/ConfirmDialog';
 import ProductThumb from '../ui/ProductThumb';
+import AddProductModal from '../inventory/AddProductModal';
+import PriceCheckModal from './PriceCheckModal';
+import QuickSaleModal from './QuickSaleModal';
+import CartLineEditModal from './CartLineEditModal';
+import SaleDoneOverlay from './SaleDoneOverlay';
 import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
+import { playBeep } from '../../utils/sound';
+
+const QUICK_BANKNOTES = [100, 200, 500, 1000, 2000];
 
 const ARABIC_INDIC_DIGIT_RE = /[\u0660-\u0669\u06F0-\u06F9]/;
 const STRICT_ASCII_DIGITS_RE = /^[0-9]*$/;
@@ -122,9 +137,27 @@ export default function PosView() {
   const [creditModalError, setCreditModalError] = useState('');
   const [printReceipt, setPrintReceipt] = useState(true);
   const [scanToast, setScanToast] = useState('');
+  const [lastScan, setLastScan] = useState(null); // { name, price }
+  const [unknownBarcode, setUnknownBarcode] = useState('');
+  const [showPriceCheck, setShowPriceCheck] = useState(false);
+  const [showQuickSale, setShowQuickSale] = useState(false);
+  const [editingCartItem, setEditingCartItem] = useState(null);
+  const [posProductModal, setPosProductModal] = useState({
+    isOpen: false,
+    editingProduct: null,
+    initialBarcode: '',
+    initialName: '',
+    addAfterSave: false,
+  });
+  const [cartDiscount, setCartDiscount] = useState({ kind: 'none', value: '' }); // 'none' | 'percent' | 'amount'
+  const [showCartDiscount, setShowCartDiscount] = useState(false);
+  const [creditCashPart, setCreditCashPart] = useState('');
+  const [saleDoneSummary, setSaleDoneSummary] = useState(null);
   const [fifoAlerts, setFifoAlerts] = useState([]);
   const [qtyDrafts, setQtyDrafts] = useState({});
   const [lastScannedProductId, setLastScannedProductId] = useState(null);
+
+  const isAdmin = user?.role === 'ADMIN';
 
   const [newCustomerName, setNewCustomerName] = useState('');
   const [newCustomerPhone, setNewCustomerPhone] = useState('');
@@ -331,6 +364,9 @@ export default function PosView() {
   const pushProductToCart = useCallback((product, qtyToAdd = 1) => {
     const safeAdd = Math.max(1, Math.min(MAX_CART_QTY, Math.floor(Number(qtyToAdd) || 1)));
     setLastScannedProductId(product.id);
+    setLastScan({ name: product.name, price: Number(product.sellingPrice || 0) });
+    setUnknownBarcode('');
+    playBeep('ok');
     setQtyDrafts((prev) => {
       if (!(product.id in prev)) return prev;
       const next = { ...prev };
@@ -349,6 +385,43 @@ export default function PosView() {
       return [...prev, { product, qty: safeAdd }];
     });
   }, []);
+
+  const handleAddOpenItem = useCallback(
+    ({ name, sellingPrice, qty = 1 }) => {
+      const openProd = {
+        id: `open_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        isOpenItem: true,
+        name,
+        barcode: null,
+        sellingPrice,
+        costPrice: 0,
+        stock: 999999,
+      };
+      pushProductToCart(openProd, qty);
+      focusScanBar();
+    },
+    [pushProductToCart, focusScanBar]
+  );
+
+  const handleRepeatLastCartItem = useCallback(() => {
+    if (cart.length === 0) return;
+    const last = cart[cart.length - 1];
+    if (!last) return;
+    pushProductToCart(last.product, 1);
+    focusScanBar();
+  }, [cart, pushProductToCart, focusScanBar]);
+
+  const handleApplyCartLineEdit = useCallback(
+    ({ product, qty }) => {
+      setCart((prev) =>
+        prev.map((it) => (it.product.id === product.id ? { ...it, product, qty } : it))
+      );
+      setLastScan({ name: product.name, price: Number(product.sellingPrice || 0) });
+      setSearchResults((prev) => prev.map((p) => (p.id === product.id ? { ...p, ...product } : p)));
+      focusScanBar();
+    },
+    [focusScanBar]
+  );
 
   const setCartItemQty = useCallback((productId, nextQty) => {
     const clamped = Math.max(1, Math.min(MAX_CART_QTY, Math.floor(nextQty)));
@@ -406,6 +479,21 @@ export default function PosView() {
       pushProductToCart(product, safeAdd);
     },
     [pushProductToCart]
+  );
+
+  const handlePosProductSaved = useCallback(
+    (savedProd) => {
+      if (!savedProd) return;
+      setSearchResults((prev) => prev.map((p) => (p.id === savedProd.id ? { ...p, ...savedProd } : p)));
+      setCart((prev) =>
+        prev.map((it) => (it.product.id === savedProd.id ? { ...it, product: { ...it.product, ...savedProd } } : it))
+      );
+      if (posProductModal.addAfterSave) {
+        addToCart(savedProd, 1);
+      }
+      loadSideData();
+    },
+    [posProductModal.addAfterSave, addToCart, loadSideData]
   );
 
   const handleCloseQuickPrice = async () => {
@@ -492,7 +580,11 @@ export default function PosView() {
     setCart([]);
     setQtyDrafts({});
     setLastScannedProductId(null);
+    setLastScan(null);
+    setUnknownBarcode('');
     setReceivedCash('');
+    setCartDiscount({ kind: 'none', value: '' });
+    setShowCartDiscount(false);
     setSelectedCustomerId('');
     setCustomerSearchTerm('');
     localStorage.removeItem('pos_cart');
@@ -529,11 +621,19 @@ export default function PosView() {
     const tax = storeSettings.enableTva && Number(storeSettings.tva) > 0
       ? roundMoney((subtotal * Number(storeSettings.tva)) / 100)
       : 0;
-    const total = roundMoney(subtotal + tax);
-    return { subtotal, tax, total };
-  }, [cart, storeSettings]);
+    const gross = roundMoney(subtotal + tax);
+    const rawDiscVal = Math.max(0, Number(cartDiscount.value) || 0);
+    let discountAmount = 0;
+    if (cartDiscount.kind === 'percent' && rawDiscVal > 0) {
+      discountAmount = roundMoney((gross * Math.min(100, rawDiscVal)) / 100);
+    } else if (cartDiscount.kind === 'amount' && rawDiscVal > 0) {
+      discountAmount = roundMoney(Math.min(gross, rawDiscVal));
+    }
+    const total = roundMoney(Math.max(0, gross - discountAmount));
+    return { subtotal, tax, discountAmount, total };
+  }, [cart, storeSettings, cartDiscount]);
 
-  const { total } = calculateTotal();
+  const { discountAmount, total } = calculateTotal();
   const parsedReceived = parseFloat(receivedCash);
   const changeDue =
     Number.isFinite(parsedReceived) && parsedReceived >= total ? roundMoney(parsedReceived - total) : null;
@@ -632,13 +732,19 @@ export default function PosView() {
     setCreditModalError('');
     setCreditModalSearch(customerSearchTerm.trim());
     setCreditModalSelectedId(selectedCustomerId || '');
+    // Pre-fill split cash upfront if cashier typed a partial amount in Cash Received (< total)
+    const prePartial =
+      Number.isFinite(parsedReceived) && parsedReceived > 0 && parsedReceived < total
+        ? String(parsedReceived)
+        : '';
+    setCreditCashPart(prePartial);
     setCreditModalTab('existing');
     setShowCreditModal(true);
     setTimeout(() => creditSearchInputRef.current?.focus(), 60);
-  }, [customerSearchTerm, selectedCustomerId]);
+  }, [customerSearchTerm, selectedCustomerId, parsedReceived, total]);
 
   const handleCreateSale = useCallback(
-    async (paymentType = 'CASH', overrideCustomerId = null) => {
+    async (paymentType = 'CASH', overrideCustomerId = null, splitCashUpfront = null) => {
       if (cart.length === 0 || submittingSaleRef.current) return;
 
       const resolvedCustomerId = overrideCustomerId || selectedCustomerId;
@@ -652,48 +758,89 @@ export default function PosView() {
         submittingSaleRef.current = true;
         setIsSubmittingSale(true);
         try {
+          const resolvedSplitInput =
+            splitCashUpfront !== null && splitCashUpfront !== ''
+              ? splitCashUpfront
+              : paymentType === 'CREDIT' && Number.isFinite(parsedReceived) && parsedReceived > 0 && parsedReceived < total
+                ? parsedReceived
+                : 0;
+          const splitCashNum =
+            paymentType === 'CREDIT'
+              ? Math.max(0, Math.min(total, roundMoney(Number(resolvedSplitInput) || 0)))
+              : 0;
+          const effectivePaid = paymentType === 'CASH' ? total : splitCashNum;
           const saleData = {
             totalAmount: total,
-            paidAmount: paymentType === 'CASH' ? total : 0,
+            paidAmount: effectivePaid,
+            discount: discountAmount,
             paymentType,
             customerId: resolvedCustomerId ? parseInt(resolvedCustomerId, 10) : null,
             userId: user?.id || null,
             force: true,
             items: cart.map((item) => ({
               product: item.product,
+              isOpenItem: Boolean(item.product?.isOpenItem),
+              unitPrice: Number(item.product?.sellingPrice || 0),
               qty: Math.max(1, Math.floor(Number(item.qty) || 1)),
             })),
           };
 
           const result = await window.electronAPI.createSale(saleData);
+          playBeep('cash');
 
           if (result?.promotedBatches?.length > 0) {
             setFifoAlerts(result.promotedBatches);
             setTimeout(() => setFifoAlerts([]), 12000);
           }
 
+          const receiptPayload = {
+            ...result,
+            discountAmount,
+            receivedAmount:
+              result?.paymentType === 'CASH' && Number.isFinite(parsedReceived) && parsedReceived > 0
+                ? parsedReceived
+                : null,
+            changeAmount: result?.paymentType === 'CASH' ? changeDue : null,
+          };
+
           if (printReceipt && result) {
             window.dispatchEvent(
               new CustomEvent('trigger-print', {
-                detail: {
-                  data: {
-                    ...result,
-                    receivedAmount:
-                      paymentType === 'CASH' && Number.isFinite(parsedReceived) && parsedReceived > 0
-                        ? parsedReceived
-                        : null,
-                    changeAmount: changeDue,
-                  },
-                },
+                detail: { data: receiptPayload },
               })
             );
+          }
+
+          // Show Giant Green Change / Split Summary overlay when change is due or partial cash+credit was used
+          const shouldShowDoneOverlay =
+            (result?.paymentType === 'CASH' && changeDue !== null && changeDue > 0) ||
+            (result?.paymentType === 'CREDIT' && Number(result?.paidAmount || 0) > 0);
+
+          if (shouldShowDoneOverlay && result) {
+            setSaleDoneSummary({
+              sale: result,
+              receiptPayload,
+              paymentType: result.paymentType,
+              totalAmount: result.totalAmount,
+              paidAmount: result.paidAmount,
+              creditDue: result.creditDue ?? roundMoney(Math.max(0, result.totalAmount - result.paidAmount)),
+              receivedAmount: result.paymentType === 'CASH' ? parsedReceived : result.paidAmount,
+              changeAmount: result.paymentType === 'CASH' ? changeDue : 0,
+              customerName: result.customer?.name || null,
+              customerNewDebt: result.customerNewDebt ?? null,
+            });
           }
 
           setCart([]);
           setQtyDrafts({});
           setLastScannedProductId(null);
+          setLastScan(null);
+          setUnknownBarcode('');
           setSearchTerm('');
           setReceivedCash('');
+          setCartDiscount({ kind: 'none', value: '' });
+          setShowCartDiscount(false);
+          setCreditCashPart('');
           setSelectedCustomerId('');
           setCustomerSearchTerm('');
           setShowCreditModal(false);
@@ -703,6 +850,7 @@ export default function PosView() {
           window.dispatchEvent(new CustomEvent('sales-updated'));
           focusScanBar();
         } catch (err) {
+          playBeep('error');
           setDialogConfig({
             isOpen: true,
             title: t('error'),
@@ -722,6 +870,7 @@ export default function PosView() {
       openCreditCheckoutModal,
       user,
       total,
+      discountAmount,
       printReceipt,
       parsedReceived,
       changeDue,
@@ -757,7 +906,7 @@ export default function PosView() {
         setNewCustomerNumber('');
         setSelectedCustomerId(created.id.toString());
         setCustomerSearchTerm(created.name);
-        await handleCreateSale('CREDIT', created.id.toString());
+        await handleCreateSale('CREDIT', created.id.toString(), creditCashPart);
       } catch (err) {
         setCreditModalError(err.message);
       }
@@ -774,7 +923,7 @@ export default function PosView() {
     const picked = customers.find((c) => c.id.toString() === creditModalSelectedId);
     setSelectedCustomerId(creditModalSelectedId);
     if (picked) setCustomerSearchTerm(picked.name);
-    await handleCreateSale('CREDIT', creditModalSelectedId);
+    await handleCreateSale('CREDIT', creditModalSelectedId, creditCashPart);
   };
 
   // Process barcode string (from global HID wedge, search Enter, or Layer-3 Qty burst rescue)
@@ -783,27 +932,45 @@ export default function PosView() {
       const code = normalizeScannedBarcode(rawCode, { minLengthForSearch: 1 });
       if (!code || !window.electronAPI?.getProductByBarcode) return false;
 
+      // Signature dzbuild-pos speed trick: scanning the next customer's item while Change Overlay is open
+      // immediately dismisses the overlay and starts the next sale!
+      if (saleDoneSummary) {
+        setSaleDoneSummary(null);
+      }
+
       const exactMatch = await window.electronAPI.getProductByBarcode(code);
       if (exactMatch) {
         addToCart(exactMatch, qtyOverride);
         setSearchTerm('');
+        setUnknownBarcode('');
         return true;
       }
+      playBeep('error');
+      setUnknownBarcode(code);
       showToast(
         tr(
-          `الباركود "${code}" غير موجود`,
-          `Code-barres "${code}" introuvable`,
-          `Barcode "${code}" not found`
+          `الباركود "${code}" غير موجود — يمكنك إنشاؤه أو بيعه كمنتج حر أعلاه`,
+          `Code-barres "${code}" introuvable — créez-le ou vendez en Article libre ci-dessus`,
+          `Barcode "${code}" not found — create it or use Open Item above`
         )
       );
       return false;
     },
-    [addToCart, showToast, tr]
+    [addToCart, showToast, tr, saleDoneSummary]
   );
 
   // Layer 1 + Layer 3 Global HID Barcode Scanner Hook
+  // Intentionally keeps scanner ACTIVE while saleDoneSummary is shown so scanning starts the next sale!
   const anyModalOpen = Boolean(
-    pricePromptProduct || showQuickAddCustomer || showCreditModal || showDraftsModal || dialogConfig.isOpen
+    pricePromptProduct ||
+      showQuickAddCustomer ||
+      showCreditModal ||
+      showDraftsModal ||
+      showPriceCheck ||
+      showQuickSale ||
+      editingCartItem ||
+      posProductModal.isOpen ||
+      dialogConfig.isOpen
   );
 
   useBarcodeScanner({
@@ -859,9 +1026,31 @@ export default function PosView() {
         return;
       }
 
-      if (pricePromptProduct || showQuickAddCustomer || showCreditModal || dialogConfig.isOpen) return;
+      if (
+        pricePromptProduct ||
+        showQuickAddCustomer ||
+        showCreditModal ||
+        showPriceCheck ||
+        showQuickSale ||
+        editingCartItem ||
+        posProductModal.isOpen ||
+        saleDoneSummary ||
+        dialogConfig.isOpen
+      ) {
+        return;
+      }
 
-      // Function keys F1-F9 (work from anywhere on POS)
+      // Function keys F1-F12 (work from anywhere on POS)
+      if (e.key === 'F11') {
+        e.preventDefault();
+        setShowPriceCheck(true);
+        return;
+      }
+      if (e.key === 'F12') {
+        e.preventDefault();
+        setShowQuickSale(true);
+        return;
+      }
       if (e.key === 'F1') {
         e.preventDefault();
         if (cart.length > 0) handleCreateSale('CASH');
@@ -1028,6 +1217,11 @@ export default function PosView() {
     pricePromptProduct,
     showQuickAddCustomer,
     showCreditModal,
+    showPriceCheck,
+    showQuickSale,
+    editingCartItem,
+    posProductModal.isOpen,
+    saleDoneSummary,
     dialogConfig.isOpen,
     cart,
     activeCartProductId,
@@ -1075,6 +1269,8 @@ export default function PosView() {
     if (normalizedCode && normalizedCode !== searchTerm.trim()) {
       setSearchTerm(normalizedCode);
     }
+    playBeep('error');
+    setUnknownBarcode(normalizedCode || trimmed);
     showToast(
       tr(
         `الباركود "${normalizedCode || trimmed}" غير موجود`,
@@ -1083,6 +1279,17 @@ export default function PosView() {
       )
     );
     focusScanBar(true);
+  };
+
+  // Auto-refocus scan bar when clicking any non-editable surface on POS (dzbuild-pos ergonomics)
+  const handlePosPointerUp = (e) => {
+    if (anyModalOpen || saleDoneSummary) return;
+    if (e.target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    setTimeout(() => {
+      if (!document.querySelector('[role="dialog"]')) {
+        searchInputRef.current?.focus();
+      }
+    }, 0);
   };
 
   // Visual product card renderer across all 3 sizes (Compact | Moyen | Grand)
@@ -1185,78 +1392,163 @@ export default function PosView() {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 h-full bg-slate-50 dark:bg-slate-900 gap-3 p-3 overflow-hidden">
-      {/* Left/Middle Panel - Scanner, Pinned Favorites, Top Sellers & Product Lookup */}
+    <div
+      onPointerUp={handlePosPointerUp}
+      className="grid grid-cols-1 lg:grid-cols-12 h-full bg-slate-50 dark:bg-slate-900 gap-3 p-3 overflow-hidden"
+    >
+      {/* Left/Middle Panel - Scanner, Quick Actions, Pinned Favorites, Top Sellers & Product Lookup */}
       <div className="lg:col-span-6 flex flex-col min-h-0 bg-white dark:bg-slate-800 rounded-3xl shadow-sm border border-slate-200 dark:border-slate-700 overflow-hidden">
-        <div className="p-3 border-b border-slate-200 dark:border-slate-700 flex gap-2 items-center">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 absolute start-3 top-2.5 text-slate-400" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              className={`w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-10 ${
-                activeMultiplier > 1 ? 'pe-16' : 'pe-12'
-              } p-2 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all text-sm`}
-              placeholder={tr(
-                'امسح الباركود أو ابحث (مثال: 6* ثم امسح للكمية)...',
-                'Scanner ou chercher (ex: 6* puis scan pour qté)...',
-                'Scan barcode or search (e.g. 6* then scan for qty)...'
+        <div className="p-3 border-b border-slate-200 dark:border-slate-700 space-y-2">
+          <div className="flex gap-2 items-center">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 absolute start-3 top-2.5 text-slate-400" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                className={`w-full bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl ps-10 ${
+                  activeMultiplier > 1 ? 'pe-16' : 'pe-12'
+                } p-2 outline-none focus:border-brand-500 focus:ring-2 focus:ring-brand-500/20 transition-all text-sm`}
+                placeholder={tr(
+                  'امسح الباركود أو ابحث (مثال: 6* ثم امسح للكمية)...',
+                  'Scanner ou chercher (ex: 6* puis scan pour qté)...',
+                  'Scan barcode or search (e.g. 6* then scan for qty)...'
+                )}
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(normalizeLiveBarcodeInput(e.target.value))}
+                onKeyDown={handleSearchKeyDown}
+              />
+              {activeMultiplier > 1 ? (
+                <span className="absolute end-2 top-1.5 px-2 py-0.5 rounded-lg bg-brand-500 text-white text-xs font-black font-mono shadow-xs">
+                  ×{activeMultiplier}
+                </span>
+              ) : (
+                <kbd className="absolute end-2 top-2 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500">
+                  F4
+                </kbd>
               )}
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(normalizeLiveBarcodeInput(e.target.value))}
-              onKeyDown={handleSearchKeyDown}
-            />
-            {activeMultiplier > 1 ? (
-              <span className="absolute end-2 top-1.5 px-2 py-0.5 rounded-lg bg-brand-500 text-white text-xs font-black font-mono shadow-xs">
-                ×{activeMultiplier}
-              </span>
-            ) : (
-              <kbd className="absolute end-2 top-2 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-slate-200/70 dark:bg-slate-800 text-slate-500">
-                F4
-              </kbd>
-            )}
+            </div>
+
+            {/* 3-Mode Visual Card Size Switcher (Compact | Moyen | Grand) */}
+            <div
+              className="flex items-center bg-slate-100 dark:bg-slate-900 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700 shrink-0"
+              title={tr('حجم صور المنتجات', 'Taille des cartes produits', 'Product card size')}
+            >
+              {[
+                { id: 'sm', icon: List, label: tr('مضغوط', 'Compact', 'Compact') },
+                { id: 'md', icon: LayoutGrid, label: tr('متوسط', 'Moyen', 'Medium') },
+                { id: 'lg', icon: Maximize2, label: tr('كبير', 'Grand', 'Large') },
+              ].map((opt) => {
+                const Icon = opt.icon;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setCardSize(opt.id)}
+                    title={opt.label}
+                    className={`p-1.5 rounded-lg transition-colors ${
+                      cardSize === opt.id
+                        ? 'bg-brand-500 text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="bg-brand-50 dark:bg-brand-500/10 px-2.5 py-1.5 rounded-xl border border-brand-100 dark:border-brand-500/20 hidden sm:flex items-center gap-1.5 shrink-0">
+              <Barcode className="w-4 h-4 text-brand-500" />
+              {catalogTotal > 0 && (
+                <span className="text-[11px] font-black text-brand-600 dark:text-brand-400">
+                  {catalogTotal.toLocaleString()}
+                </span>
+              )}
+            </div>
           </div>
 
-          {/* 3-Mode Visual Card Size Switcher (Compact | Moyen | Grand) */}
-          <div
-            className="flex items-center bg-slate-100 dark:bg-slate-900 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700 shrink-0"
-            title={tr('حجم صور المنتجات', 'Taille des cartes produits', 'Product card size')}
-          >
-            {[
-              { id: 'sm', icon: List, label: tr('مضغوط', 'Compact', 'Compact') },
-              { id: 'md', icon: LayoutGrid, label: tr('متوسط', 'Moyen', 'Medium') },
-              { id: 'lg', icon: Maximize2, label: tr('كبير', 'Grand', 'Large') },
-            ].map((opt) => {
-              const Icon = opt.icon;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setCardSize(opt.id)}
-                  title={opt.label}
-                  className={`p-1.5 rounded-lg transition-colors ${
-                    cardSize === opt.id
-                      ? 'bg-brand-500 text-white shadow-xs'
-                      : 'text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="bg-brand-50 dark:bg-brand-500/10 px-2.5 py-1.5 rounded-xl border border-brand-100 dark:border-brand-500/20 hidden sm:flex items-center gap-1.5 shrink-0">
-            <Barcode className="w-4 h-4 text-brand-500" />
-            {catalogTotal > 0 && (
-              <span className="text-[11px] font-black text-brand-600 dark:text-brand-400">
-                {catalogTotal.toLocaleString()}
-              </span>
+          {/* Supermarket Quick Tools Strip (Price Check F11 + Quick Sale/Open Item F12) */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setShowPriceCheck(true)}
+              className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-brand-50 dark:hover:bg-brand-500/15 border border-slate-200 dark:border-slate-700 hover:border-brand-400 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 transition-colors"
+            >
+              <ScanLine className="w-3.5 h-3.5 text-brand-500" />
+              <span>{tr('تحقق من السعر', 'Vérif. Prix', 'Price Check')}</span>
+              <kbd className="text-[9px] font-mono px-1 rounded bg-white dark:bg-slate-800 text-slate-400">F11</kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowQuickSale(true)}
+              className="px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/15 hover:bg-amber-100 dark:hover:bg-amber-500/25 border border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 text-xs font-bold flex items-center gap-1.5 transition-colors"
+            >
+              <Zap className="w-3.5 h-3.5 text-amber-500" />
+              <span>{tr('أقسام / منتج حر', 'Rayons / Article libre', 'Quick / Open Item')}</span>
+              <kbd className="text-[9px] font-mono px-1 rounded bg-white/80 dark:bg-slate-800 text-amber-600">F12</kbd>
+            </button>
+            {lastScan && !unknownBarcode && !scanToast && (
+              <div className="ms-auto px-3 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-xs font-bold flex items-center gap-2 max-w-[260px]">
+                <span className="text-emerald-700 dark:text-emerald-300 truncate">{lastScan.name}</span>
+                <span className="font-mono font-black text-emerald-600 dark:text-emerald-400 shrink-0">
+                  {lastScan.price.toLocaleString()} {currency}
+                </span>
+              </div>
             )}
           </div>
         </div>
 
-        {scanToast && (
+        {/* Actionable Unknown Barcode Banner (Zero Double-Work right in POS!) */}
+        {unknownBarcode && (
+          <div className="mx-3 mt-2 px-3.5 py-2.5 rounded-2xl bg-red-50 dark:bg-red-500/15 border-2 border-red-300 dark:border-red-500/40 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-xs font-bold text-red-700 dark:text-red-300">
+              {tr('غير موجود:', 'Introuvable :', 'Unknown:')}{' '}
+              <span className="font-mono font-black px-1.5 py-0.5 rounded bg-red-100 dark:bg-red-900/50">{unknownBarcode}</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const code = unknownBarcode;
+                    setUnknownBarcode('');
+                    setPosProductModal({
+                      isOpen: true,
+                      editingProduct: null,
+                      initialBarcode: code,
+                      initialName: '',
+                      addAfterSave: true,
+                    });
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-black flex items-center gap-1 shadow-xs"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {tr('إنشاء وبيع الآن', 'Créer & Vendre', 'Create & Sell')}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setUnknownBarcode('');
+                  setShowQuickSale(true);
+                }}
+                className="px-2.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-black flex items-center gap-1 shadow-xs"
+              >
+                <Zap className="w-3.5 h-3.5" />
+                {tr('بيع حر', 'Article libre', 'Open Item')}
+              </button>
+              <button
+                type="button"
+                onClick={() => setUnknownBarcode('')}
+                className="p-1 text-red-500 hover:bg-red-100 dark:hover:bg-red-500/20 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {scanToast && !unknownBarcode && (
           <div className="mx-3 mt-2 px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/20 text-amber-700 dark:text-amber-300 text-xs font-bold">
             {scanToast}
           </div>
@@ -1540,6 +1832,17 @@ export default function PosView() {
               {cart.length > 0 && (
                 <button
                   type="button"
+                  onClick={handleRepeatLastCartItem}
+                  title={tr('تكرار آخر منتج (+1)', 'Répéter le dernier article (+1)', 'Repeat last item (+1)')}
+                  className="px-2 py-1.5 rounded-xl bg-slate-200/80 dark:bg-slate-700 hover:bg-brand-500 hover:text-white text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1 transition-colors"
+                >
+                  <CopyPlus className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              {cart.length > 0 && (
+                <button
+                  type="button"
                   onClick={handleParkCart}
                   title={tr('تعليق السلة مؤقتاً (F7)', 'Mettre en attente / Brouillon (F7)', 'Park cart to Drafts (F7)')}
                   className="relative px-2.5 py-1.5 rounded-xl bg-blue-500 hover:bg-blue-600 text-white text-xs font-bold flex items-center gap-1.5 shadow-sm transition-all active:scale-95"
@@ -1572,6 +1875,7 @@ export default function PosView() {
                 <div
                   key={item.product.id}
                   onClick={() => setLastScannedProductId(item.product.id)}
+                  onDoubleClick={() => setEditingCartItem(item)}
                   className={`p-3 rounded-2xl flex items-center gap-3 group border transition-all cursor-pointer ${
                     isSelectedRow
                       ? 'bg-brand-50/70 dark:bg-brand-500/10 border-brand-500/70 ring-1 ring-brand-500/20 shadow-sm'
@@ -1737,18 +2041,31 @@ export default function PosView() {
                       </div>
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      removeFromCart(item.product.id);
-                      focusScanBar();
-                    }}
-                    title={tr('حذف (Suppr)', 'Supprimer (Suppr)', 'Remove (Delete)')}
-                    className="p-2 text-red-300 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-xl transition-all"
-                  >
-                    <Trash2 className="w-5 h-5" />
-                  </button>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingCartItem(item);
+                      }}
+                      title={tr('تعديل السعر / تخفيض / صورة', 'Modifier prix / remise / fiche', 'Edit price / discount / product')}
+                      className="p-2 text-blue-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-500/10 rounded-xl transition-all"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeFromCart(item.product.id);
+                        focusScanBar();
+                      }}
+                      title={tr('حذف (Suppr)', 'Supprimer (Suppr)', 'Remove (Delete)')}
+                      className="p-2 text-red-300 hover:text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-xl transition-all"
+                    >
+                      <Trash2 className="w-5 h-5" />
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -1795,6 +2112,104 @@ export default function PosView() {
                 />
               </button>
             </div>
+
+            {/* Quick Algerian Banknote Pills (100 / 200 / 500 / 1000 / 2000 DA + Exact) + Cart Discount Toggle */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              {QUICK_BANKNOTES.map((note) => (
+                <button
+                  key={note}
+                  type="button"
+                  disabled={cart.length === 0}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => {
+                    const cur = Number(receivedCash) || 0;
+                    setReceivedCash(String(roundMoney(cur + note)));
+                  }}
+                  className="px-2 py-1 rounded-lg bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-brand-500 hover:text-brand-600 disabled:opacity-40 text-[11px] font-mono font-black text-slate-700 dark:text-slate-200 transition-colors active:scale-95"
+                >
+                  +{note}
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={cart.length === 0}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => setReceivedCash(String(total))}
+                className="px-2.5 py-1 rounded-lg bg-brand-50 dark:bg-brand-500/15 border border-brand-200 dark:border-brand-500/30 hover:bg-brand-500 hover:text-white disabled:opacity-40 text-[11px] font-black text-brand-700 dark:text-brand-300 transition-colors"
+              >
+                {tr('بالضبط', 'Exact', 'Exact')}
+              </button>
+              {receivedCash && (
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => setReceivedCash('')}
+                  className="px-2 py-1 rounded-lg bg-slate-200 dark:bg-slate-700 text-[11px] font-black text-slate-600 dark:text-slate-300"
+                >
+                  C
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={cart.length === 0}
+                onClick={() => {
+                  setShowCartDiscount((v) => !v);
+                  if (cartDiscount.kind === 'none') {
+                    setCartDiscount({ kind: 'amount', value: '' });
+                  }
+                }}
+                className={`ms-auto px-2.5 py-1 rounded-lg text-[11px] font-black flex items-center gap-1 border transition-colors ${
+                  discountAmount > 0
+                    ? 'bg-emerald-500 text-white border-emerald-500'
+                    : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:border-brand-500'
+                }`}
+              >
+                <Percent className="w-3 h-3" />
+                {discountAmount > 0
+                  ? `-${discountAmount.toLocaleString()} ${currency}`
+                  : tr('تخفيض', 'Remise', 'Disc.')}
+              </button>
+            </div>
+
+            {showCartDiscount && cart.length > 0 && (
+              <div className="p-2.5 rounded-2xl bg-white dark:bg-slate-800 border border-brand-300 dark:border-brand-500/40 flex items-center gap-2">
+                <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 text-[11px] font-black shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setCartDiscount((d) => ({ ...d, kind: 'amount' }))}
+                    className={`px-2 py-1 rounded-md ${cartDiscount.kind === 'amount' ? 'bg-brand-500 text-white' : 'text-slate-500'}`}
+                  >
+                    {currency}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCartDiscount((d) => ({ ...d, kind: 'percent' }))}
+                    className={`px-2 py-1 rounded-md ${cartDiscount.kind === 'percent' ? 'bg-brand-500 text-white' : 'text-slate-500'}`}
+                  >
+                    %
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  placeholder={cartDiscount.kind === 'percent' ? '5, 10...' : '50, 100...'}
+                  value={cartDiscount.value}
+                  onChange={(e) => setCartDiscount((d) => ({ ...d, value: e.target.value }))}
+                  className="flex-1 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-1.5 text-sm font-mono font-black outline-none focus:border-brand-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCartDiscount({ kind: 'none', value: '' });
+                    setShowCartDiscount(false);
+                  }}
+                  className="p-1.5 rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
 
             {/* Cash Received / Change Calculator */}
             <div className="grid grid-cols-2 gap-3 items-center">
@@ -2066,13 +2481,42 @@ export default function PosView() {
         size="md"
       >
         <form onSubmit={handleConfirmCreditModal} className="space-y-4">
-          <div className="p-3 rounded-2xl bg-red-50 dark:bg-red-500/10 border border-red-100 dark:border-red-500/20 flex items-center justify-between">
-            <span className="text-xs font-bold text-red-700 dark:text-red-300">
-              {tr('مبلغ السلة بالكريدي', 'Montant du panier en crédit', 'Cart Credit Amount')}
-            </span>
-            <span className="text-xl font-black text-red-600 dark:text-red-400 font-mono">
-              {total.toLocaleString()} {currency}
-            </span>
+          <div className="p-3 rounded-2xl bg-red-50 dark:bg-red-500/10 border border-red-100 dark:border-red-500/20 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-bold text-red-700 dark:text-red-300">
+                {tr('إجمالي السلة', 'Total du panier', 'Cart Total')}
+              </span>
+              <span className="text-xl font-black text-red-600 dark:text-red-400 font-mono">
+                {total.toLocaleString()} {currency}
+              </span>
+            </div>
+
+            {/* Split Cash + Credit Payment Input */}
+            <div className="pt-2 border-t border-red-200/70 dark:border-red-500/20 flex items-center gap-2">
+              <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300 shrink-0">
+                {tr('دفعة نقدية الآن (اختياري):', 'Avance espèces (optionnel) :', 'Cash Paid Now (optional):')}
+              </label>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                max={total}
+                placeholder="0"
+                value={creditCashPart}
+                onChange={(e) => setCreditCashPart(e.target.value)}
+                className="flex-1 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-1.5 text-sm font-mono font-black outline-none focus:border-brand-500 text-end"
+              />
+            </div>
+            {Number(creditCashPart) > 0 && Number(creditCashPart) < total && (
+              <div className="flex items-center justify-between text-xs font-black">
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  {tr('نقداً:', 'Espèces :', 'Cash:')} {Number(creditCashPart).toLocaleString()} {currency}
+                </span>
+                <span className="text-red-600 dark:text-red-400">
+                  {tr('المتبقي كريدي:', 'Reste Crédit :', 'Credit:')} {roundMoney(total - Number(creditCashPart)).toLocaleString()} {currency}
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex gap-2">
@@ -2296,6 +2740,90 @@ export default function PosView() {
           </button>
         </form>
       </Modal>
+
+      {/* Price Check Modal (F11) */}
+      <PriceCheckModal
+        isOpen={showPriceCheck}
+        isAdmin={isAdmin}
+        onClose={() => {
+          setShowPriceCheck(false);
+          focusScanBar();
+        }}
+        onAddToCart={(prod) => addToCart(prod, 1)}
+        onEditProduct={async (prod) => {
+          const fresh = window.electronAPI?.getProductById
+            ? await window.electronAPI.getProductById(prod.id).catch(() => prod)
+            : prod;
+          setPosProductModal({
+            isOpen: true,
+            editingProduct: fresh || prod,
+            initialBarcode: '',
+            initialName: '',
+            addAfterSave: false,
+          });
+        }}
+      />
+
+      {/* Department Quick Keys / Open Item Modal (F12) */}
+      <QuickSaleModal
+        isOpen={showQuickSale}
+        onClose={() => {
+          setShowQuickSale(false);
+          focusScanBar();
+        }}
+        onAddOpenItem={handleAddOpenItem}
+      />
+
+      {/* Cart Line Edit Modal (Price override, % / DA discount, Full Card jump) */}
+      <CartLineEditModal
+        item={editingCartItem}
+        isOpen={!!editingCartItem}
+        isAdmin={isAdmin}
+        onClose={() => {
+          setEditingCartItem(null);
+          focusScanBar();
+        }}
+        onApply={handleApplyCartLineEdit}
+        onOpenFullProductEdit={async (prod) => {
+          const fresh = window.electronAPI?.getProductById
+            ? await window.electronAPI.getProductById(prod.id).catch(() => prod)
+            : prod;
+          setPosProductModal({
+            isOpen: true,
+            editingProduct: fresh || prod,
+            initialBarcode: '',
+            initialName: '',
+            addAfterSave: false,
+          });
+        }}
+      />
+
+      {/* Full Product Create / Edit right inside POS */}
+      <AddProductModal
+        isOpen={posProductModal.isOpen}
+        editingProduct={posProductModal.editingProduct}
+        initialBarcode={posProductModal.initialBarcode}
+        initialName={posProductModal.initialName}
+        onClose={() => {
+          setPosProductModal({ isOpen: false, editingProduct: null, initialBarcode: '', initialName: '', addAfterSave: false });
+          focusScanBar();
+        }}
+        onSaved={handlePosProductSaved}
+      />
+
+      {/* Giant Post-Sale Change / Split Summary Overlay (auto-dismissed by next barcode scan!) */}
+      <SaleDoneOverlay
+        summary={saleDoneSummary}
+        onDismiss={() => {
+          setSaleDoneSummary(null);
+          focusScanBar();
+        }}
+        onReprint={() => {
+          if (saleDoneSummary?.receiptPayload) {
+            window.dispatchEvent(new CustomEvent('trigger-print', { detail: { data: saleDoneSummary.receiptPayload } }));
+          }
+        }}
+      />
 
       <ConfirmDialog
         isOpen={dialogConfig.isOpen}

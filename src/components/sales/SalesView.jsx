@@ -12,6 +12,7 @@ import {
   X,
   Trash2,
   CheckCircle2,
+  RotateCcw,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
@@ -21,9 +22,16 @@ export default function SalesView() {
   const [sales, setSales] = useState([]);
   const [customers, setCustomers] = useState([]);
   const [searchTerm, setSearchTerm] = useState('');
+  const [dateFilter, setDateFilter] = useState('all'); // 'today' | 'week' | 'all'
+  const [paymentFilter, setPaymentFilter] = useState('all'); // 'all' | 'CASH' | 'CREDIT'
   const [selectedSale, setSelectedSale] = useState(null);
   const [loading, setLoading] = useState(true);
   const [dialogConfig, setDialogConfig] = useState({ isOpen: false });
+
+  // Partial Return mode inside Sale Details modal
+  const [showReturnPanel, setShowReturnPanel] = useState(false);
+  const [returnMap, setReturnMap] = useState({}); // { [saleItemId]: { qty, restock } }
+  const [isReturning, setIsReturning] = useState(false);
 
   // Retroactive Cash <-> Credit toggle state inside View Details modal
   const [showCreditAssign, setShowCreditAssign] = useState(false);
@@ -73,6 +81,8 @@ export default function SalesView() {
   const openSaleDetails = (sale) => {
     setSelectedSale(sale);
     setShowCreditAssign(false);
+    setShowReturnPanel(false);
+    setReturnMap({});
     setCreditAssignMode('existing');
     setCreditCustomerSearch('');
     setCreditSelectedCustomerId(sale.customerId ? String(sale.customerId) : '');
@@ -85,7 +95,81 @@ export default function SalesView() {
   const closeSaleDetails = () => {
     setSelectedSale(null);
     setShowCreditAssign(false);
+    setShowReturnPanel(false);
+    setReturnMap({});
     setPaymentFeedback(null);
+  };
+
+  const toggleReturnPanel = () => {
+    if (!showReturnPanel && selectedSale) {
+      const init = {};
+      for (const it of selectedSale.items || []) {
+        init[it.id] = { qty: 0, restock: true };
+      }
+      setReturnMap(init);
+      setShowCreditAssign(false);
+      setPaymentFeedback(null);
+    }
+    setShowReturnPanel((v) => !v);
+  };
+
+  const returnPreviewTotal = useMemo(() => {
+    if (!selectedSale || !showReturnPanel) return 0;
+    let sum = 0;
+    for (const it of selectedSale.items || []) {
+      const q = Math.min(Number(it.quantity || 0), Math.max(0, Number(returnMap[it.id]?.qty || 0)));
+      if (q > 0) sum += q * Number(it.unitPrice || 0);
+    }
+    return Math.round((Math.min(Number(selectedSale.totalAmount || 0), sum) + Number.EPSILON) * 100) / 100;
+  }, [selectedSale, showReturnPanel, returnMap]);
+
+  const handleConfirmPartialReturn = async () => {
+    if (!selectedSale || !window.electronAPI?.partialReturnSale || isReturning || returnPreviewTotal <= 0) return;
+    const payloadItems = (selectedSale.items || [])
+      .map((it) => ({
+        saleItemId: it.id,
+        returnQty: Math.min(Number(it.quantity || 0), Math.max(0, Number(returnMap[it.id]?.qty || 0))),
+        restock: returnMap[it.id]?.restock !== false,
+      }))
+      .filter((x) => x.returnQty > 0);
+    if (payloadItems.length === 0) return;
+
+    setIsReturning(true);
+    setPaymentFeedback(null);
+    try {
+      const res = await window.electronAPI.partialReturnSale({
+        saleId: selectedSale.id,
+        items: payloadItems,
+        userId: user?.id || null,
+      });
+      if (!res?.success) {
+        setPaymentFeedback({ type: 'error', text: res?.message || tr('فشل الإرجاع', 'Échec du retour', 'Return failed') });
+        return;
+      }
+      await loadSales();
+      await loadCustomers();
+      window.dispatchEvent(new CustomEvent('sales-updated'));
+
+      if (res.saleDeleted) {
+        closeSaleDetails();
+      } else if (res.sale) {
+        setSelectedSale(res.sale);
+        setShowReturnPanel(false);
+        setReturnMap({});
+        setPaymentFeedback({
+          type: 'success',
+          text: tr(
+            `تم الإرجاع بنجاح (${res.returnTotal.toLocaleString()} ${currency}) — نقداً: ${res.cashRefund.toLocaleString()} · تخفيض كريدي: ${res.creditReduction.toLocaleString()}`,
+            `Retour validé (${res.returnTotal.toLocaleString()} ${currency}) — Espèces : ${res.cashRefund.toLocaleString()} · Crédit réduit : ${res.creditReduction.toLocaleString()}`,
+            `Return completed (${res.returnTotal.toLocaleString()} ${currency}) — Cash: ${res.cashRefund.toLocaleString()} · Credit reduced: ${res.creditReduction.toLocaleString()}`
+          ),
+        });
+      }
+    } catch (err) {
+      setPaymentFeedback({ type: 'error', text: err.message });
+    } finally {
+      setIsReturning(false);
+    }
   };
 
   const filteredCustomers = useMemo(() => {
@@ -247,10 +331,30 @@ export default function SalesView() {
     });
   };
 
-  const filteredSales = sales.filter(
-    (s) =>
-      s.id.toString().includes(searchTerm) ||
-      (s.customer && s.customer.name.toLowerCase().includes(searchTerm.toLowerCase()))
+  const filteredSales = useMemo(() => {
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const weekStart = todayStart - 6 * 24 * 60 * 60 * 1000;
+    const q = searchTerm.trim().toLowerCase();
+
+    return sales.filter((s) => {
+      if (paymentFilter !== 'all' && s.paymentType !== paymentFilter) return false;
+      if (dateFilter !== 'all') {
+        const ts = new Date(s.createdAt).getTime();
+        if (dateFilter === 'today' && ts < todayStart) return false;
+        if (dateFilter === 'week' && ts < weekStart) return false;
+      }
+      if (!q) return true;
+      return (
+        s.id.toString().includes(q) ||
+        (s.customer && s.customer.name.toLowerCase().includes(q))
+      );
+    });
+  }, [sales, searchTerm, dateFilter, paymentFilter]);
+
+  const filteredTotalSum = useMemo(
+    () => Math.round((filteredSales.reduce((acc, s) => acc + Number(s.totalAmount || 0), 0) + Number.EPSILON) * 100) / 100,
+    [filteredSales]
   );
 
   const formatDate = (dateStr) => {
@@ -283,8 +387,8 @@ export default function SalesView() {
       </div>
 
       <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-col overflow-hidden flex-1 min-h-0">
-        <div className="p-4 border-b border-slate-200 dark:border-slate-700 flex items-center gap-4">
-          <div className="relative flex-1 max-w-md">
+        <div className="p-4 border-b border-slate-200 dark:border-slate-700 flex flex-wrap items-center gap-3 justify-between">
+          <div className="relative flex-1 min-w-[220px] max-w-md">
             <Search className="absolute start-3 top-1/2 -translate-y-1/2 text-slate-400 w-5 h-5" />
             <input
               type="text"
@@ -293,6 +397,56 @@ export default function SalesView() {
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
             />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Date Range Pills */}
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold">
+              {[
+                { id: 'today', label: tr('اليوم', 'Aujourd’hui', 'Today') },
+                { id: 'week', label: tr('7 أيام', '7 jours', '7 Days') },
+                { id: 'all', label: tr('الكل', 'Tout', 'All') },
+              ].map((d) => (
+                <button
+                  key={d.id}
+                  type="button"
+                  onClick={() => setDateFilter(d.id)}
+                  className={`px-2.5 py-1 rounded-lg transition-colors ${
+                    dateFilter === d.id
+                      ? 'bg-brand-500 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {d.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Payment Method Filter Pills */}
+            <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-bold">
+              {[
+                { id: 'all', label: tr('الكل', 'Tous', 'All') },
+                { id: 'CASH', label: t('cash') },
+                { id: 'CREDIT', label: t('credit') },
+              ].map((pm) => (
+                <button
+                  key={pm.id}
+                  type="button"
+                  onClick={() => setPaymentFilter(pm.id)}
+                  className={`px-2.5 py-1 rounded-lg transition-colors ${
+                    paymentFilter === pm.id
+                      ? 'bg-brand-500 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {pm.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="px-3 py-1.5 rounded-xl bg-brand-50 dark:bg-brand-500/10 border border-brand-200 dark:border-brand-500/20 text-xs font-black text-brand-700 dark:text-brand-300 font-mono">
+              {filteredSales.length} · {filteredTotalSum.toLocaleString()} {currency}
+            </div>
           </div>
         </div>
 
@@ -339,11 +493,21 @@ export default function SalesView() {
                         className={`px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1 w-fit ${
                           sale.paymentType === 'CASH'
                             ? 'bg-green-100 text-green-600 dark:bg-green-500/10'
+                            : Number(sale.paidAmount || 0) > 0
+                            ? 'bg-amber-100 text-amber-700 dark:bg-amber-500/15 dark:text-amber-300'
                             : 'bg-red-100 text-red-600 dark:bg-red-500/10'
                         }`}
                       >
                         <CreditCard className="w-3 h-3" />
-                        {sale.paymentType === 'CASH' ? t('cash') : t('credit')}
+                        {sale.paymentType === 'CASH'
+                          ? t('cash')
+                          : Number(sale.paidAmount || 0) > 0
+                          ? tr(
+                              `جزئي (${Number(sale.paidAmount).toLocaleString()} + كريدي)`,
+                              `Mixte (${Number(sale.paidAmount).toLocaleString()} + Crédit)`,
+                              `Split (${Number(sale.paidAmount).toLocaleString()} + Credit)`
+                            )
+                          : t('credit')}
                       </span>
                     </td>
                     <td className="px-6 py-4 font-bold text-slate-800 dark:text-white">
@@ -440,28 +604,137 @@ export default function SalesView() {
                 </div>
               )}
 
-              {/* Retroactive Cash <-> Credit Toggle Panel */}
-              <div className="mb-5">
-                {selectedSale.paymentType === 'CASH' ? (
-                  <div className="space-y-3">
+              {/* Retroactive Cash <-> Credit Toggle & Partial Return Action Bar */}
+              <div className="mb-5 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  {selectedSale.paymentType === 'CASH' ? (
                     <button
                       type="button"
                       disabled={isUpdatingPayment}
                       onClick={() => {
                         setShowCreditAssign((prev) => !prev);
+                        setShowReturnPanel(false);
                         setPaymentFeedback(null);
                       }}
-                      className="w-full py-2.5 px-4 rounded-xl border-2 border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 font-bold text-sm flex items-center justify-center gap-2 transition-all"
+                      className="w-full py-2.5 px-4 rounded-xl border-2 border-red-200 dark:border-red-500/30 bg-red-50/70 dark:bg-red-500/10 hover:bg-red-100 dark:hover:bg-red-500/20 text-red-600 dark:text-red-400 font-bold text-xs flex items-center justify-center gap-2 transition-all"
                     >
                       <ArrowLeftRight className="w-4 h-4" />
                       {tr('تحويل الفاتورة إلى كريدي', 'Convertir en Crédit', 'Convert to Credit')}
                     </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={isUpdatingPayment}
+                      onClick={() => applyPaymentFlip({ paymentType: 'CASH' })}
+                      className="w-full py-2.5 px-4 rounded-xl border-2 border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold text-xs flex items-center justify-center gap-2 transition-all"
+                    >
+                      <Banknote className="w-4 h-4" />
+                      {tr('تحديد كمدفوع (نقداً)', 'Marquer Payé (Espèces)', 'Mark as Paid / Cash')}
+                    </button>
+                  )}
 
-                    {showCreditAssign && (
-                      <form
-                        onSubmit={handleConfirmConvertToCredit}
-                        className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 space-y-3"
+                  <button
+                    type="button"
+                    onClick={toggleReturnPanel}
+                    className={`w-full py-2.5 px-4 rounded-xl border-2 font-bold text-xs flex items-center justify-center gap-2 transition-all ${
+                      showReturnPanel
+                        ? 'border-amber-500 bg-amber-500 text-white shadow-sm'
+                        : 'border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 hover:bg-amber-100 text-amber-700 dark:text-amber-300'
+                    }`}
+                  >
+                    <RotateCcw className="w-4 h-4" />
+                    {tr('إرجاع جزئي لمنتج (Retour)', 'Retour partiel d’article(s)', 'Partial Item Return')}
+                  </button>
+                </div>
+
+                {showReturnPanel && (
+                  <div className="p-4 rounded-2xl bg-amber-50/60 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 space-y-3">
+                    <p className="text-xs font-black text-amber-800 dark:text-amber-300">
+                      {tr(
+                        'حدد الكمية المرتجعة لكل منتج (سيتم إرجاعها للمخزون وتصحيح الصندوق أو الكريدي تلقائياً):',
+                        'Choisissez les quantités retournées (remise en stock + ajustement caisse/crédit automatique) :',
+                        'Select returned quantities per item (restock + automatic cash/credit adjustment):'
+                      )}
+                    </p>
+                    <div className="space-y-2 max-h-48 overflow-y-auto custom-scrollbar">
+                      {(selectedSale.items || []).map((it) => {
+                        const entry = returnMap[it.id] || { qty: 0, restock: true };
+                        return (
+                          <div
+                            key={it.id}
+                            className="p-2.5 rounded-xl bg-white dark:bg-slate-800 border border-amber-200/70 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="font-bold text-slate-800 dark:text-white truncate">
+                                {it.product?.name || it.productName || tr('منتج', 'Article', 'Item')}
+                              </p>
+                              <p className="text-[11px] font-mono text-slate-400">
+                                {tr('المباع:', 'Vendu :', 'Sold:')} {it.quantity} × {Number(it.unitPrice).toLocaleString()} {currency}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <label className="flex items-center gap-1 text-[10px] font-bold text-slate-500 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={entry.restock !== false}
+                                  onChange={(e) =>
+                                    setReturnMap((m) => ({
+                                      ...m,
+                                      [it.id]: { ...entry, restock: e.target.checked },
+                                    }))
+                                  }
+                                  className="w-3.5 h-3.5 accent-brand-500"
+                                />
+                                {tr('للمخزون', 'Stock', 'Restock')}
+                              </label>
+                              <input
+                                type="number"
+                                min="0"
+                                max={it.quantity}
+                                step="any"
+                                value={entry.qty}
+                                onChange={(e) => {
+                                  const v = Math.min(Number(it.quantity), Math.max(0, Number(e.target.value) || 0));
+                                  setReturnMap((m) => ({ ...m, [it.id]: { ...entry, qty: v } }));
+                                }}
+                                className="w-16 text-center py-1 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-300 dark:border-slate-600 font-mono font-black outline-none focus:border-amber-500"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReturnMap((m) => ({ ...m, [it.id]: { ...entry, qty: Number(it.quantity) } }))
+                                }
+                                className="px-2 py-1 rounded-lg bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[10px] font-black"
+                              >
+                                {tr('الكل', 'Max', 'All')}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <span className="text-xs font-black text-amber-900 dark:text-amber-200">
+                        {tr('قيمة الإرجاع:', 'Montant retour :', 'Return value:')}{' '}
+                        <span className="font-mono text-base">{returnPreviewTotal.toLocaleString()} {currency}</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isReturning || returnPreviewTotal <= 0}
+                        onClick={handleConfirmPartialReturn}
+                        className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 disabled:opacity-40 text-white text-xs font-black shadow-sm"
                       >
+                        {tr('تأكيد الإرجاع', 'Valider le Retour', 'Confirm Return')}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {selectedSale.paymentType === 'CASH' && showCreditAssign && (
+                  <form
+                    onSubmit={handleConfirmConvertToCredit}
+                    className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-700 space-y-3"
+                  >
                         <div className="flex gap-2">
                           <button
                             type="button"
@@ -583,18 +856,6 @@ export default function SalesView() {
                         </div>
                       </form>
                     )}
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={isUpdatingPayment}
-                    onClick={() => applyPaymentFlip({ paymentType: 'CASH' })}
-                    className="w-full py-2.5 px-4 rounded-xl border-2 border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-bold text-sm flex items-center justify-center gap-2 transition-all"
-                  >
-                    <Banknote className="w-4 h-4" />
-                    {tr('تحديد كمدفوع (نقداً)', 'Marquer comme Payé (Espèces)', 'Mark as Paid / Cash')}
-                  </button>
-                )}
               </div>
 
               <div className="mb-3 font-bold text-slate-500 uppercase text-xs">

@@ -203,3 +203,45 @@ model AuditLog {
   user      User?    @relation(fields: [userId], references: [id])
   createdAt DateTime @default(now())
 }
+
+model ZakatSettings {
+  id               Int      @id @default(1)
+  goldPricePerGram Float    @default(27000) @map("gold_price_per_gram")
+  nisabDa          Float    @default(2295000) @map("nisab_da")
+  useCustomNisab   Boolean  @default(false) @map("use_custom_nisab")
+  valuationMode    String   @default("selling") @map("valuation_mode")
+  deductDebts      Boolean  @default(true) @map("deduct_debts")
+  hawlDate         String?  @map("hawl_date")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  @@map("zakat_settings")
+}
+
+model ZakatSnapshot {
+  id                 Int       @id @default(autoincrement())
+  snapshotDate       DateTime  @default(now()) @map("snapshot_date")
+  hijriYear          String?   @map("hijri_year")
+  gregorianYear      Int       @map("gregorian_year")
+  goldPricePerGram   Float     @map("gold_price_per_gram")
+  nisabDa            Float     @map("nisab_da")
+  valuationMode      String    @map("valuation_mode")
+  stockValue         Float     @map("stock_value")
+  cashAndBank        Float     @map("cash_and_bank")
+  customerCredits    Float     @map("customer_credits")
+  doubtfulCredits    Float     @map("doubtful_credits")
+  collectableCredits Float     @map("collectable_credits")
+  supplierDebts      Float     @map("supplier_debts")
+  otherDueBills      Float     @map("other_due_bills")
+  deductDebts        Boolean   @map("deduct_debts")
+  totalDeductions    Float     @map("total_deductions")
+  netWealth          Float     @map("net_wealth")
+  isAboveNisab       Boolean   @map("is_above_nisab")
+  zakatDue           Float     @map("zakat_due")
+  isPaid             Boolean   @default(false) @map("is_paid")
+  paidAt             DateTime? @map("paid_at")
+  note               String?
+  createdAt          DateTime  @default(now()) @map("created_at")
+
+  @@index([snapshotDate])
+  @@map("zakat_snapshots")
+}

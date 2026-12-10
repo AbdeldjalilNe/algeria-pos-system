@@ -1,5 +1,6 @@
 import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle, Keyboard, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useAppContext } from '../../context/AppProvider';
 
 const LANG_OPTIONS = [
@@ -9,6 +10,7 @@ const LANG_OPTIONS = [
 ];
 
 export default function Header({ onOpenShortcuts }) {
+  const navigate = useNavigate();
   const { lang, setLang, theme, toggleTheme, storeSettings, t, tr, sidebarCollapsed, toggleSidebar } = useAppContext();
   const [alertState, setAlertState] = useState({ totalCount: 0, outOfStock: [], lowStock: [] });
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -40,6 +42,17 @@ export default function Header({ onOpenShortcuts }) {
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
+
+  const jumpToInventoryProduct = (prod) => {
+    setIsDropdownOpen(false);
+    navigate('/inventory', {
+      state: {
+        focusProductId: prod.id,
+        focusBarcode: prod.barcode || '',
+        focusQuery: prod.barcode || prod.name || '',
+      },
+    });
+  };
 
   const { totalCount, outOfStock, lowStock } = alertState;
 
@@ -121,20 +134,22 @@ export default function Header({ onOpenShortcuts }) {
                       {tr('نفذت من المخزون', 'Rupture de stock', 'Out of Stock')}
                     </p>
                     {outOfStock.map((p) => (
-                      <div
+                      <button
+                        type="button"
                         key={p.id}
-                        className="flex items-center gap-3 p-2 hover:bg-red-50 dark:hover:bg-red-500/5 rounded-xl transition-colors"
+                        onClick={() => jumpToInventoryProduct(p)}
+                        className="w-full text-start flex items-center gap-3 p-2 hover:bg-red-50 dark:hover:bg-red-500/10 rounded-xl transition-colors cursor-pointer"
                       >
                         <div className="w-8 h-8 rounded-lg bg-red-100 dark:bg-red-500/20 flex items-center justify-center shrink-0">
                           <XCircle className="w-4 h-4 text-red-600" />
                         </div>
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <p className="text-xs font-bold text-slate-800 dark:text-white truncate">{p.name}</p>
                           <p className="text-[10px] text-red-500 font-bold">
-                            {tr('غير متوفر', 'Indisponible', 'Unavailable')}
+                            {tr('غير متوفر — اضغط للتعديل', 'Rupture — cliquer pour réappro', 'Unavailable — click to restock')}
                           </p>
                         </div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}
@@ -145,20 +160,22 @@ export default function Header({ onOpenShortcuts }) {
                       {tr('مخزون منخفض', 'Stock faible', 'Low Stock Warning')}
                     </p>
                     {lowStock.map((p) => (
-                      <div
+                      <button
+                        type="button"
                         key={p.id}
-                        className="flex items-center gap-3 p-2 hover:bg-amber-50 dark:hover:bg-amber-500/5 rounded-xl transition-colors"
+                        onClick={() => jumpToInventoryProduct(p)}
+                        className="w-full text-start flex items-center gap-3 p-2 hover:bg-amber-50 dark:hover:bg-amber-500/10 rounded-xl transition-colors cursor-pointer"
                       >
                         <div className="w-8 h-8 rounded-lg bg-amber-100 dark:bg-amber-500/20 flex items-center justify-center shrink-0">
                           <AlertTriangle className="w-4 h-4 text-amber-600" />
                         </div>
-                        <div className="min-w-0">
+                        <div className="min-w-0 flex-1">
                           <p className="text-xs font-bold text-slate-800 dark:text-white truncate">{p.name}</p>
                           <p className="text-[10px] text-amber-600 font-bold">
-                            {tr('الكمية:', 'Stock :', 'Stock:')} {p.stock}
+                            {tr('الكمية:', 'Stock :', 'Stock:')} {p.stock} · {tr('تعديل ↗', 'Modifier ↗', 'Edit ↗')}
                           </p>
                         </div>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}

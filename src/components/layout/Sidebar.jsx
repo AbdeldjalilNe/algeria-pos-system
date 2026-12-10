@@ -9,7 +9,8 @@ import {
   Settings as SettingsIcon,
   LogOut,
   Barcode,
-  Activity
+  Activity,
+  Scale
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import logo from '../../assets/logo.png';
@@ -25,6 +26,7 @@ export default function Sidebar() {
     { name: t('suppliers'), path: '/suppliers', icon: <Truck className="w-5 h-5" />, roles: ['ADMIN'] },
     { name: t('sales_history'), path: '/sales', icon: <History className="w-5 h-5" />, roles: ['ADMIN', 'CASHIER'] },
     { name: t('reports'), path: '/reports', icon: <BarChart3 className="w-5 h-5" />, roles: ['ADMIN'] },
+    { name: t('zakat'), path: '/zakat', icon: <Scale className="w-5 h-5" />, roles: ['ADMIN'] },
     { name: t('barcodes'), path: '/barcodes', icon: <Barcode className="w-5 h-5" />, roles: ['ADMIN', 'CASHIER'] },
     { name: t('audit_logs'), path: '/logs', icon: <Activity className="w-5 h-5" />, roles: ['ADMIN'] },
     { name: t('settings'), path: '/settings', icon: <SettingsIcon className="w-5 h-5" />, roles: ['ADMIN'] },

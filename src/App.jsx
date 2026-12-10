@@ -5,6 +5,7 @@ import InventoryView from './components/inventory/InventoryView';
 import CustomersView from './components/customers/CustomersView';
 import SuppliersView from './components/suppliers/SuppliersView';
 import ReportsView from './components/reports/ReportsView';
+import ZakatView from './components/zakat/ZakatView';
 import SalesView from './components/sales/SalesView';
 import SettingsView from './components/settings/SettingsView';
 import BarcodesView from './components/barcodes/BarcodesView';
@@ -39,6 +40,7 @@ export default function App() {
           <Route path="customers" element={<CustomersView />} />
           <Route path="suppliers" element={isAdmin ? <SuppliersView /> : <Navigate to="/" replace />} />
           <Route path="reports" element={isAdmin ? <ReportsView /> : <Navigate to="/" replace />} />
+          <Route path="zakat" element={isAdmin ? <ZakatView /> : <Navigate to="/" replace />} />
           <Route path="sales" element={<SalesView />} />
           <Route path="barcodes" element={<BarcodesView />} />
           <Route path="logs" element={isAdmin ? <AuditLogsView /> : <Navigate to="/" replace />} />

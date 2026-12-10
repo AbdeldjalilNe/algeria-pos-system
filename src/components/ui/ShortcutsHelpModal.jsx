@@ -16,6 +16,8 @@ export default function ShortcutsHelpModal({ isOpen, onClose }) {
     { key: 'F7', desc: tr('تعليق السلة مؤقتاً (مسودة)', 'Mettre le panier en attente (Brouillon)', 'Park active cart to Draft queue') },
     { key: 'F8', desc: tr('فتح قائمة السلات المعلقة', 'Ouvrir les paniers en attente', 'Open Parked Drafts queue') },
     { key: 'F9', desc: tr('إفراغ السلة الحالية', 'Vider le panier actif', 'Empty active cart') },
+    { key: 'F11', desc: tr('التحقق من السعر دون إضافة للسلة (بشحال هذا؟)', 'Vérification Prix sans ajouter au panier', 'Price Check (without adding to cart)') },
+    { key: 'F12', desc: tr('أقسام سريعة / بيع منتج حر بدون باركود', 'Touches Rayons / Article libre (sans code)', 'Department Keys / Open Item') },
     { key: '↑ / ↓', desc: tr('التنقل بين منتجات السلة أو البحث', 'Naviguer dans le panier / résultats', 'Select cart item or search result') },
     { key: '+ / -', desc: tr('زيادة / إنقاص كمية المنتج المحدد', 'Quantité +1 / -1 (pavé numérique)', 'Increment / decrement selected qty') },
     { key: 'Suppr', desc: tr('حذف المنتج المحدد من السلة', 'Supprimer l’article sélectionné du panier', 'Delete selected item from cart') },

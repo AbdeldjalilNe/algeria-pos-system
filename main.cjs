@@ -322,6 +322,48 @@ async function runMigrations() {
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_description_idx ON Product(description)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_sellingPrice_idx ON Product(sellingPrice)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_isPinned_idx ON Product(isPinned)`);
+
+        // Standalone Offline MARW Algeria Zakat Tables (zakat_settings & zakat_snapshots)
+        await prisma.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "zakat_settings" (
+                "id" INTEGER NOT NULL PRIMARY KEY DEFAULT 1,
+                "gold_price_per_gram" REAL NOT NULL DEFAULT 27000,
+                "nisab_da" REAL NOT NULL DEFAULT 2295000,
+                "use_custom_nisab" BOOLEAN NOT NULL DEFAULT 0,
+                "valuation_mode" TEXT NOT NULL DEFAULT 'selling',
+                "deduct_debts" BOOLEAN NOT NULL DEFAULT 1,
+                "hawl_date" TEXT,
+                "updated_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await prisma.$executeRawUnsafe(`
+            CREATE TABLE IF NOT EXISTS "zakat_snapshots" (
+                "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+                "snapshot_date" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                "hijri_year" TEXT,
+                "gregorian_year" INTEGER NOT NULL,
+                "gold_price_per_gram" REAL NOT NULL,
+                "nisab_da" REAL NOT NULL,
+                "valuation_mode" TEXT NOT NULL,
+                "stock_value" REAL NOT NULL,
+                "cash_and_bank" REAL NOT NULL,
+                "customer_credits" REAL NOT NULL,
+                "doubtful_credits" REAL NOT NULL,
+                "collectable_credits" REAL NOT NULL,
+                "supplier_debts" REAL NOT NULL,
+                "other_due_bills" REAL NOT NULL,
+                "deduct_debts" BOOLEAN NOT NULL,
+                "total_deductions" REAL NOT NULL,
+                "net_wealth" REAL NOT NULL,
+                "is_above_nisab" BOOLEAN NOT NULL,
+                "zakat_due" REAL NOT NULL,
+                "is_paid" BOOLEAN NOT NULL DEFAULT 0,
+                "paid_at" DATETIME,
+                "note" TEXT,
+                "created_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+        `);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS zakat_snapshots_snapshot_date_idx ON zakat_snapshots(snapshot_date)`);
     } catch (err) {
         console.error("Migration failed:", err);
     }
@@ -929,6 +971,15 @@ ipcMain.handle("delete-stock-batch", async (event, { batchId, userId }) => {
     return { success: true };
 });
 
+ipcMain.handle("get-product-by-id", async (event, rawId) => {
+    const id = parseInt(rawId, 10);
+    if (!Number.isInteger(id)) return null;
+    return await prisma.product.findUnique({
+        where: { id },
+        include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } }
+    });
+});
+
 // O(log N) exact barcode scan lookup (matches Code Barre OR secondary Référence EAN; AZERTY + Arabic-digit safe)
 ipcMain.handle("get-product-by-barcode", async (event, rawCode) => {
     const raw = (rawCode || '').trim();
@@ -1237,8 +1288,12 @@ function getItemUnitCost(item) {
 }
 
 function calcSaleProfit(sale) {
-    // Only realized (CASH) sales count toward realized daily profit; unpaid CREDIT sales contribute 0 until paid.
-    if (!sale || sale.paymentType === 'CREDIT') return 0;
+    // Only realized cash portion counts toward realized daily profit; unpaid CREDIT contributes 0 until paid.
+    if (!sale) return 0;
+    const paid = Number(sale.paidAmount ?? (sale.paymentType === 'CREDIT' ? 0 : sale.totalAmount) ?? 0);
+    const saleTotal = Number(sale.totalAmount) || 0;
+    if (sale.paymentType === 'CREDIT' && paid <= 0) return 0;
+
     const items = Array.isArray(sale.items) ? sale.items : [];
     let itemsSubtotal = 0;
     let itemsProfit = 0;
@@ -1249,10 +1304,14 @@ function calcSaleProfit(sale) {
         itemsSubtotal += unitPrice * qty;
         itemsProfit += (unitPrice - unitCost) * qty;
     }
-    const saleTotal = Number(sale.totalAmount) || 0;
     // Deduct any sale-level discount (if totalAmount < itemsSubtotal); TVA (totalAmount > itemsSubtotal) is excluded from profit
     const discount = itemsSubtotal > saleTotal ? itemsSubtotal - saleTotal : 0;
-    return roundMoney(itemsProfit - discount);
+    const fullProfit = itemsProfit - discount;
+    if (sale.paymentType === 'CREDIT' && saleTotal > 0) {
+        const ratio = Math.min(1, Math.max(0, paid / saleTotal));
+        return roundMoney(fullProfit * ratio);
+    }
+    return roundMoney(fullProfit);
 }
 
 function matchSaleDebtNote(note, saleId) {
@@ -1339,11 +1398,14 @@ ipcMain.handle("delete-product", async (event, arg) => {
     }
 });
 
-// GET CUSTOMERS — enriched with totalDebt calculation
+// GET CUSTOMERS — enriched with totalDebt calculation & newest-first debt history
 ipcMain.handle("get-customers", async () => {
-    const customers = await prisma.customer.findMany({ include: { debts: true } });
+    const customers = await prisma.customer.findMany({
+        include: { debts: { orderBy: { createdAt: 'desc' } } },
+        orderBy: { id: 'asc' }
+    });
     return customers.map(c => {
-        const totalDebt = c.debts.reduce((sum, d) => d.type === 'DEBT' ? sum + d.amount : sum - d.amount, 0);
+        const totalDebt = roundMoney(c.debts.reduce((sum, d) => d.type === 'DEBT' ? sum + d.amount : sum - d.amount, 0));
         return { ...c, totalDebt: Math.max(0, totalDebt) };
     });
 });
@@ -1360,6 +1422,39 @@ ipcMain.handle("create-customer", async (event, data) => {
         }
     }
     return await prisma.customer.create({ data });
+});
+
+ipcMain.handle("update-customer", async (event, rawData) => {
+    const id = parseInt(rawData?.id, 10);
+    if (!Number.isInteger(id)) throw new Error('Client invalide / زبون غير صالح');
+    const name = String(rawData?.name || '').trim();
+    if (!name) throw new Error('Le nom du client est obligatoire / اسم الزبون مطلوب');
+
+    const phone = rawData?.phone ? String(rawData.phone).trim() : null;
+    const ALGERIAN_PHONE_REGEX = /^0[2-7]\d{7,8}$/;
+    if (phone && !ALGERIAN_PHONE_REGEX.test(phone.replace(/\s/g, ''))) {
+        throw new Error('Numéro invalide (Mobile: 05/06/07, Fixe: 02/03/04) / رقم الهاتف غير صحيح');
+    }
+
+    const parsedNum =
+        rawData?.customerNumber !== undefined && rawData?.customerNumber !== null && rawData?.customerNumber !== ''
+            ? parseInt(rawData.customerNumber, 10)
+            : null;
+    if (parsedNum !== null && !Number.isNaN(parsedNum)) {
+        const existingNum = await prisma.customer.findUnique({ where: { customerNumber: parsedNum } });
+        if (existingNum && existingNum.id !== id) {
+            throw new Error(`Le numéro client #${parsedNum} est déjà utilisé par ${existingNum.name} / رقم الزبون مستخدم بالفعل`);
+        }
+    }
+
+    return await prisma.customer.update({
+        where: { id },
+        data: {
+            name,
+            phone,
+            ...(parsedNum !== null && !Number.isNaN(parsedNum) ? { customerNumber: parsedNum } : {}),
+        },
+    });
 });
 
 ipcMain.handle("add-credit-transaction", async (event, data) => {
@@ -1414,12 +1509,21 @@ ipcMain.handle("delete-customer", async (event, arg) => {
 
 ipcMain.handle("get-sales", async () => await prisma.sale.findMany({ include: { customer: true, items: { include: { product: true } } }, orderBy: { createdAt: "desc" } }));
 
-// CREATE SALE — server-authoritative totals/cost snapshots, stock decrement & auto-credit debt
+ipcMain.handle("get-sale-by-id", async (event, rawId) => {
+    const id = parseInt(rawId, 10);
+    if (!Number.isInteger(id)) return null;
+    return await prisma.sale.findUnique({
+        where: { id },
+        include: { customer: true, items: { include: { product: true } } },
+    });
+});
+
+// CREATE SALE — server-authoritative totals/cost snapshots, open items, split cash+credit, FIFO promotion & auto-credit debt
 ipcMain.handle("create-sale", async (event, data) => {
     if (!data?.items || !Array.isArray(data.items) || data.items.length === 0) {
         throw new Error("Panier vide / السلة فارغة");
     }
-    const paymentType = data.paymentType === 'CREDIT' ? 'CREDIT' : 'CASH';
+    let paymentType = data.paymentType === 'CREDIT' ? 'CREDIT' : 'CASH';
     const customerId = data.customerId ? parseInt(data.customerId, 10) : null;
 
     if (paymentType === 'CREDIT' && !customerId) {
@@ -1443,6 +1547,28 @@ ipcMain.handle("create-sale", async (event, data) => {
             if (!Number.isFinite(qty) || qty <= 0) {
                 throw new Error("Quantité invalide / الكمية غير صالحة");
             }
+
+            const isOpenItem = Boolean(item?.isOpenItem || item?.product?.isOpenItem || item?.product?.id === null || item?.product?.id === undefined || String(item?.product?.id).startsWith('open_'));
+            if (isOpenItem) {
+                const openName = String(item?.product?.name || item?.productName || 'Article libre').trim() || 'Article libre';
+                const unitPrice = roundMoney(Number(item?.unitPrice ?? item?.product?.sellingPrice ?? 0));
+                if (!Number.isFinite(unitPrice) || unitPrice < 0) {
+                    throw new Error("Prix invalide / السعر غير صالح");
+                }
+                const subtotal = roundMoney(qty * unitPrice);
+                itemsSubtotal = roundMoney(itemsSubtotal + subtotal);
+                preparedItems.push({
+                    productId: null,
+                    productName: openName,
+                    quantity: qty,
+                    unitPrice,
+                    unitCost: 0,
+                    subtotal,
+                    currentStock: 0,
+                });
+                continue;
+            }
+
             const prodId = Number(item?.product?.id);
             const dbProd = Number.isFinite(prodId)
                 ? await tx.product.findUnique({ where: { id: prodId } })
@@ -1450,11 +1576,13 @@ ipcMain.handle("create-sale", async (event, data) => {
             if (!dbProd) {
                 throw new Error("Produit introuvable / المنتج غير موجود");
             }
-            const unitPrice = roundMoney(
-                item?.product?.sellingPrice !== undefined && Number.isFinite(Number(item.product.sellingPrice))
-                    ? Number(item.product.sellingPrice)
-                    : Number(dbProd.sellingPrice || 0)
-            );
+            const rawUnitPrice =
+                item?.unitPrice !== undefined && Number.isFinite(Number(item.unitPrice))
+                    ? Number(item.unitPrice)
+                    : item?.product?.sellingPrice !== undefined && Number.isFinite(Number(item.product.sellingPrice))
+                        ? Number(item.product.sellingPrice)
+                        : Number(dbProd.sellingPrice || 0);
+            const unitPrice = Math.max(0, roundMoney(rawUnitPrice));
             const unitCost = roundMoney(Number(dbProd.costPrice || 0));
             const subtotal = roundMoney(qty * unitPrice);
             itemsSubtotal = roundMoney(itemsSubtotal + subtotal);
@@ -1477,7 +1605,22 @@ ipcMain.handle("create-sale", async (event, data) => {
             ? Math.min(roundMoney(itemsSubtotal + tax), roundMoney(rawDiscount))
             : 0;
         const totalAmount = roundMoney(itemsSubtotal + tax - discount);
-        const paidAmount = paymentType === 'CASH' ? totalAmount : 0;
+
+        // Support Split Payment (partial cash upfront + remaining on customer credit)
+        let paidAmount = totalAmount;
+        let creditDue = 0;
+        if (paymentType === 'CREDIT') {
+            const rawPaid = Number(data.paidAmount || 0);
+            const safePaid = Number.isFinite(rawPaid) && rawPaid > 0 ? roundMoney(Math.min(totalAmount, rawPaid)) : 0;
+            if (safePaid >= totalAmount && totalAmount > 0) {
+                paymentType = 'CASH';
+                paidAmount = totalAmount;
+                creditDue = 0;
+            } else {
+                paidAmount = safePaid;
+                creditDue = roundMoney(Math.max(0, totalAmount - safePaid));
+            }
+        }
 
         const sale = await tx.sale.create({
             data: {
@@ -1502,6 +1645,7 @@ ipcMain.handle("create-sale", async (event, data) => {
 
         const promotedBatches = [];
         for (const item of preparedItems) {
+            if (!item.productId) continue;
             const prodNow = await tx.product.findUnique({
                 where: { id: item.productId },
                 include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
@@ -1566,19 +1710,27 @@ ipcMain.handle("create-sale", async (event, data) => {
             }
         }
 
-        // Auto-register credit debt if payment type is CREDIT
-        if (paymentType === 'CREDIT' && customerId) {
+        // Auto-register remaining credit debt if payment type is CREDIT
+        let customerNewDebt = null;
+        if (paymentType === 'CREDIT' && customerId && creditDue > 0) {
             await tx.creditDebt.create({
                 data: {
                     customerId,
-                    amount: totalAmount,
+                    amount: creditDue,
                     type: 'DEBT',
-                    note: `Facture #${sale.id}`,
+                    note: paidAmount > 0 ? `Facture #${sale.id} (Avance ${paidAmount} DA)` : `Facture #${sale.id}`,
                 },
             });
         }
+        if (customerId) {
+            const custDebts = await tx.creditDebt.findMany({ where: { customerId } });
+            customerNewDebt = Math.max(
+                0,
+                roundMoney(custDebts.reduce((sum, d) => (d.type === 'DEBT' ? sum + d.amount : sum - d.amount), 0))
+            );
+        }
 
-        return { ...sale, promotedBatches };
+        return { ...sale, discountAmount: discount, creditDue, customerNewDebt, promotedBatches };
     });
 });
 
@@ -1730,6 +1882,159 @@ ipcMain.handle("update-sale-payment", async (event, arg) => {
             success: false,
             message: err?.message || 'فشل تعديل حالة الدفع',
         };
+    }
+});
+
+// PARTIAL RETURN — return selected quantities from an existing sale with atomic restock + cash/kridi refund
+ipcMain.handle("partial-return-sale", async (event, arg) => {
+    try {
+        const saleId = parseInt(arg?.saleId, 10);
+        const userId = arg?.userId ? parseInt(arg.userId, 10) : null;
+        const reqItems = Array.isArray(arg?.items) ? arg.items : [];
+        if (!Number.isInteger(saleId) || reqItems.length === 0) {
+            return { success: false, message: 'Veuillez sélectionner au moins un article à retourner / يرجى اختيار منتج واحد على الأقل' };
+        }
+
+        const result = await prisma.$transaction(async (tx) => {
+            const sale = await tx.sale.findUnique({
+                where: { id: saleId },
+                include: { items: { include: { product: true } }, customer: true },
+            });
+            if (!sale) throw new Error('Vente introuvable / الفاتورة غير موجودة');
+
+            const itemById = new Map(sale.items.map((it) => [it.id, it]));
+            let rawReturnTotal = 0;
+            const processed = [];
+
+            for (const req of reqItems) {
+                const saleItemId = parseInt(req?.saleItemId, 10);
+                const returnQty = roundMoney(Number(req?.returnQty || 0));
+                if (!Number.isInteger(saleItemId) || returnQty <= 0) continue;
+
+                const saleItem = itemById.get(saleItemId);
+                if (!saleItem) continue;
+                const clampedQty = Math.min(roundMoney(saleItem.quantity), returnQty);
+                if (clampedQty <= 0) continue;
+
+                const lineRefund = roundMoney(clampedQty * Number(saleItem.unitPrice || 0));
+                rawReturnTotal = roundMoney(rawReturnTotal + lineRefund);
+                processed.push({
+                    saleItem,
+                    returnQty: clampedQty,
+                    restock: req?.restock !== false,
+                    lineRefund,
+                });
+            }
+
+            if (processed.length === 0) {
+                throw new Error('Aucune quantité valide sélectionnée / لا توجد كمية صالحة للإرجاع');
+            }
+
+            const returnTotal = roundMoney(Math.min(Number(sale.totalAmount || 0), rawReturnTotal));
+
+            for (const entry of processed) {
+                const { saleItem, returnQty, restock } = entry;
+                if (restock && saleItem.productId) {
+                    await tx.product.updateMany({
+                        where: { id: saleItem.productId },
+                        data: { stock: { increment: returnQty } },
+                    });
+                }
+                const remainingQty = roundMoney(Number(saleItem.quantity) - returnQty);
+                if (remainingQty <= 0.0001) {
+                    await tx.saleItem.delete({ where: { id: saleItem.id } });
+                } else {
+                    await tx.saleItem.update({
+                        where: { id: saleItem.id },
+                        data: {
+                            quantity: remainingQty,
+                            subtotal: roundMoney(remainingQty * Number(saleItem.unitPrice || 0)),
+                        },
+                    });
+                }
+            }
+
+            const remainingItems = await tx.saleItem.findMany({ where: { saleId: sale.id } });
+            const newSaleTotal = remainingItems.length === 0
+                ? 0
+                : roundMoney(Math.max(0, Number(sale.totalAmount || 0) - returnTotal));
+
+            let creditReduction = 0;
+            let cashRefund = returnTotal;
+            let newPaidAmount = newSaleTotal;
+
+            if (sale.paymentType === 'CREDIT' && sale.customerId) {
+                const unpaidBefore = roundMoney(Math.max(0, Number(sale.totalAmount || 0) - Number(sale.paidAmount || 0)));
+                creditReduction = roundMoney(Math.min(unpaidBefore, returnTotal));
+                cashRefund = roundMoney(Math.max(0, returnTotal - creditReduction));
+                newPaidAmount = roundMoney(Math.max(0, Number(sale.paidAmount || 0) - cashRefund));
+
+                if (creditReduction > 0) {
+                    const debts = await tx.creditDebt.findMany({ where: { customerId: sale.customerId } });
+                    const linkedDebt = debts.find((d) => d.type === 'DEBT' && matchSaleDebtNote(d.note, sale.id));
+                    if (linkedDebt) {
+                        const nextDebtAmt = roundMoney(Number(linkedDebt.amount || 0) - creditReduction);
+                        if (nextDebtAmt <= 0.01) {
+                            await tx.creditDebt.delete({ where: { id: linkedDebt.id } });
+                        } else {
+                            await tx.creditDebt.update({
+                                where: { id: linkedDebt.id },
+                                data: { amount: nextDebtAmt },
+                            });
+                        }
+                    } else {
+                        const bal = roundMoney(debts.reduce((s, d) => (d.type === 'DEBT' ? s + d.amount : s - d.amount), 0));
+                        const offset = Math.min(creditReduction, Math.max(0, bal));
+                        if (offset > 0) {
+                            await tx.creditDebt.create({
+                                data: {
+                                    customerId: sale.customerId,
+                                    amount: offset,
+                                    type: 'PAYMENT',
+                                    note: `Retour Facture #${sale.id}`,
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+
+            let updatedSale = null;
+            let saleDeleted = false;
+            if (remainingItems.length === 0) {
+                await tx.sale.delete({ where: { id: sale.id } });
+                saleDeleted = true;
+            } else {
+                const nextType = sale.paymentType === 'CREDIT' && newPaidAmount >= newSaleTotal && newSaleTotal > 0 ? 'CASH' : sale.paymentType;
+                updatedSale = await tx.sale.update({
+                    where: { id: sale.id },
+                    data: {
+                        totalAmount: newSaleTotal,
+                        paidAmount: newPaidAmount,
+                        paymentType: nextType,
+                    },
+                    include: { customer: true, items: { include: { product: true } } },
+                });
+            }
+
+            const summaryText = processed
+                .map((p) => `${p.saleItem.product?.name || p.saleItem.productName || 'Article'} ×${p.returnQty}`)
+                .join(', ');
+            await tx.auditLog.create({
+                data: {
+                    action: 'PARTIAL_RETURN',
+                    details: `Retour Facture #${sale.id} (${summaryText}) — Total: ${returnTotal} DA | Remb. Espèces: ${cashRefund} DA | Réduc. Crédit: ${creditReduction} DA`,
+                    userId,
+                },
+            });
+
+            return { returnTotal, cashRefund, creditReduction, saleDeleted, sale: updatedSale };
+        });
+
+        return { success: true, ...result };
+    } catch (err) {
+        console.error("partial-return-sale error:", err);
+        return { success: false, message: err?.message || 'Échec du retour partiel' };
     }
 });
 
@@ -1989,19 +2294,20 @@ ipcMain.handle("get-daily-stats", async () => {
         include: { items: { include: { product: true } } }
     });
 
-    // Only realized (CASH) sales contribute to realized Today's Sales and Today's Profit.
-    // Flipping Cash -> Credit deducts both; flipping Credit -> Cash restores both immediately.
-    const realizedSales = sales.filter((s) => s.paymentType !== 'CREDIT');
+    // Realized cash includes full CASH sales plus any upfront cash paid on split CREDIT sales.
     const totalRevenue = roundMoney(
-        realizedSales.reduce((sum, s) => sum + Number(s.paidAmount ?? s.totalAmount ?? 0), 0)
+        sales.reduce((sum, s) => {
+            if (s.paymentType === 'CREDIT') return sum + Math.max(0, Number(s.paidAmount || 0));
+            return sum + Number(s.paidAmount ?? s.totalAmount ?? 0);
+        }, 0)
     );
     const totalProfit = roundMoney(
-        realizedSales.reduce((sum, s) => sum + calcSaleProfit(s), 0)
+        sales.reduce((sum, s) => sum + calcSaleProfit(s), 0)
     );
     const todayCreditSales = roundMoney(
         sales
             .filter((s) => s.paymentType === 'CREDIT')
-            .reduce((sum, s) => sum + Number(s.totalAmount || 0), 0)
+            .reduce((sum, s) => sum + Math.max(0, roundMoney(Number(s.totalAmount || 0) - Number(s.paidAmount || 0))), 0)
     );
 
     // Sum per-customer clamped unpaid debt so Reports ALWAYS matches CustomersView total exactly
@@ -2029,11 +2335,12 @@ ipcMain.handle("get-weekly-stats", async () => {
         const sales = await prisma.sale.findMany({
             where: { createdAt: { gte: start, lte: end } }
         });
-        // Realized (CASH) daily revenue so Today's bar matches Today's Sales KPI identically
+        // Realized cash daily revenue (CASH + cash upfront on split CREDIT) so Today's bar matches Today's Sales KPI identically
         const total = roundMoney(
-            sales
-                .filter((s) => s.paymentType !== 'CREDIT')
-                .reduce((sum, s) => sum + Number(s.paidAmount ?? s.totalAmount ?? 0), 0)
+            sales.reduce((sum, s) => {
+                if (s.paymentType === 'CREDIT') return sum + Math.max(0, Number(s.paidAmount || 0));
+                return sum + Number(s.paidAmount ?? s.totalAmount ?? 0);
+            }, 0)
         );
         days.push({ dayIndex: date.getDay(), date: formatLocalDateKey(date), value: total });
     }
@@ -2068,7 +2375,10 @@ ipcMain.handle("get-extended-reports", async () => {
     let creditTotal = 0;
     for (const sale of allSales) {
         if (sale.paymentType === 'CREDIT') {
-            creditTotal = roundMoney(creditTotal + Number(sale.totalAmount || 0));
+            const cashPart = Math.max(0, Number(sale.paidAmount || 0));
+            const creditPart = Math.max(0, roundMoney(Number(sale.totalAmount || 0) - cashPart));
+            if (cashPart > 0) cashTotal = roundMoney(cashTotal + cashPart);
+            creditTotal = roundMoney(creditTotal + creditPart);
         } else {
             cashTotal = roundMoney(cashTotal + Number(sale.paidAmount ?? sale.totalAmount ?? 0));
         }
@@ -2092,7 +2402,17 @@ ipcMain.handle("get-suppliers", async () => {
                         orderBy: { id: 'asc' },
                         include: {
                             product: {
-                                select: { id: true, costPrice: true, sellingPrice: true, stock: true }
+                                select: {
+                                    id: true,
+                                    name: true,
+                                    barcode: true,
+                                    imagePath: true,
+                                    costPrice: true,
+                                    sellingPrice: true,
+                                    stock: true,
+                                    alertStock: true,
+                                    isPinned: true,
+                                }
                             }
                         }
                     },
@@ -2103,6 +2423,18 @@ ipcMain.handle("get-suppliers", async () => {
     });
 });
 ipcMain.handle("create-supplier", async (event, data) => await prisma.supplier.create({ data }));
+ipcMain.handle("update-supplier", async (event, rawData) => {
+    const id = parseInt(rawData?.id, 10);
+    if (!Number.isInteger(id)) throw new Error('Fournisseur invalide / مورد غير صالح');
+    const name = String(rawData?.name || '').trim();
+    if (!name) throw new Error('Le nom du fournisseur est obligatoire / اسم المورد مطلوب');
+    const phone = rawData?.phone ? String(rawData.phone).trim() : null;
+    const ALGERIAN_PHONE_REGEX = /^0[2-7]\d{7,8}$/;
+    if (phone && !ALGERIAN_PHONE_REGEX.test(phone.replace(/\s/g, ''))) {
+        throw new Error('Numéro invalide (Mobile: 05/06/07, Fixe: 02/03/04) / رقم الهاتف غير صحيح');
+    }
+    return await prisma.supplier.update({ where: { id }, data: { name, phone } });
+});
 ipcMain.handle("add-purchase", async (event, data) => await prisma.purchase.create({ data }));
 
 // --- SHARED 3-CASE AUTOMATIC STOCK & FIFO BATCH ENGINE FOR SUPPLIER FACTURES ---
@@ -2597,4 +2929,412 @@ ipcMain.handle("get-audit-logs", async () => {
     });
 });
 ipcMain.handle("create-audit-log", async (event, data) => await prisma.auditLog.create({ data }));
+
+// ============================================================================
+// AUTO-BARCODE GENERATOR (GS1 Internal In-Store EAN-13: 20XXXXXXXXXX + Check)
+// ============================================================================
+function computeEan13CheckDigit(first12) {
+    let sum = 0;
+    for (let i = 0; i < 12; i++) {
+        const d = parseInt(first12[i], 10);
+        sum += i % 2 === 0 ? d : d * 3;
+    }
+    return String((10 - (sum % 10)) % 10);
+}
+
+function buildRandomInternalEan13() {
+    // Prefix '20' is GS1-reserved for internal store products (never conflicts with 613... commercial barcodes)
+    const timePart = String(Date.now()).slice(-6);
+    const randPart = String(crypto.randomInt(0, 10000)).padStart(4, '0');
+    const base12 = `20${timePart}${randPart}`;
+    return `${base12}${computeEan13CheckDigit(base12)}`;
+}
+
+ipcMain.handle("generate-unique-barcode", async () => {
+    for (let attempt = 0; attempt < 25; attempt++) {
+        const candidate = buildRandomInternalEan13();
+        const existing = await prisma.product.findUnique({
+            where: { barcode: candidate },
+            select: { id: true },
+        });
+        if (!existing) {
+            return { barcode: candidate };
+        }
+    }
+    throw new Error("Impossible de générer un code-barres unique");
+});
+
+// ============================================================================
+// INVENTORY GLOBAL SUMMARY & STANDALONE MARW ALGERIA ZAKAT ENGINE (85g GOLD)
+// ============================================================================
+const MARW_NISAB_GOLD_GRAMS = 85; // Strictly 85g gold (20 dinars × 4.25g) — NEVER 87.48g
+const MARW_DEFAULT_GOLD_PRICE_DA = 27000; // Official MARW 1447 H / June 18, 2026 AGENOR 18k rate
+const MARW_DEFAULT_NISAB_DA = MARW_NISAB_GOLD_GRAMS * MARW_DEFAULT_GOLD_PRICE_DA; // 2,295,000 DA
+const MARW_ZAKAT_RATE = 0.025; // 2.5% (ربع العشر)
+
+function computeMarwZakatServer({
+    goldPricePerGram = MARW_DEFAULT_GOLD_PRICE_DA,
+    useCustomNisab = false,
+    nisabDa = MARW_DEFAULT_NISAB_DA,
+    valuationMode = 'selling',
+    stockSellingValue = 0,
+    stockBuyingValue = 0,
+    cashAndBank = 0,
+    customerCredits = 0,
+    doubtfulCredits = 0,
+    supplierDebts = 0,
+    otherDueBills = 0,
+    deductDebts = true,
+}) {
+    const safeGold = Math.max(0, roundMoney(goldPricePerGram));
+    const computedNisab = roundMoney(MARW_NISAB_GOLD_GRAMS * safeGold);
+    const nisabThreshold = useCustomNisab && Number(nisabDa) > 0 ? roundMoney(nisabDa) : computedNisab;
+    const mode = valuationMode === 'buying' ? 'buying' : 'selling';
+    const stockValue = Math.max(0, roundMoney(mode === 'buying' ? stockBuyingValue : stockSellingValue));
+    const safeCash = Math.max(0, roundMoney(cashAndBank));
+    const safeCredits = Math.max(0, roundMoney(customerCredits));
+    const safeDoubtful = Math.max(0, roundMoney(doubtfulCredits));
+    const collectableCredits = roundMoney(Math.max(0, safeCredits - safeDoubtful));
+    const grossAssets = roundMoney(stockValue + safeCash + collectableCredits);
+    const safeSupplierDebts = Math.max(0, roundMoney(supplierDebts));
+    const safeOtherBills = Math.max(0, roundMoney(otherDueBills));
+    const totalDeductions = deductDebts ? roundMoney(safeSupplierDebts + safeOtherBills) : 0;
+    const netWealth = roundMoney(Math.max(0, grossAssets - totalDeductions));
+    const isAboveNisab = nisabThreshold > 0 && netWealth >= nisabThreshold;
+    const zakatDue = isAboveNisab ? roundMoney(netWealth * MARW_ZAKAT_RATE) : 0;
+
+    return {
+        nisabGoldGrams: MARW_NISAB_GOLD_GRAMS,
+        goldPricePerGram: safeGold,
+        nisabThreshold,
+        valuationMode: mode,
+        stockValue,
+        cashAndBank: safeCash,
+        customerCredits: safeCredits,
+        doubtfulCredits: safeDoubtful,
+        collectableCredits,
+        grossAssets,
+        supplierDebts: safeSupplierDebts,
+        otherDueBills: safeOtherBills,
+        deductDebts: Boolean(deductDebts),
+        totalDeductions,
+        netWealth,
+        isAboveNisab,
+        zakatDue,
+    };
+}
+
+async function getOrCreateZakatSettings() {
+    const existing = await prisma.zakatSettings.findUnique({ where: { id: 1 } });
+    if (existing) return existing;
+    try {
+        return await prisma.zakatSettings.upsert({
+            where: { id: 1 },
+            update: {},
+            create: {
+                id: 1,
+                goldPricePerGram: MARW_DEFAULT_GOLD_PRICE_DA,
+                nisabDa: MARW_DEFAULT_NISAB_DA,
+                useCustomNisab: false,
+                valuationMode: 'selling',
+                deductDebts: true,
+                hawlDate: null,
+            },
+        });
+    } catch (err) {
+        if (err?.code === 'P2002') {
+            return await prisma.zakatSettings.findUnique({ where: { id: 1 } });
+        }
+        throw err;
+    }
+}
+
+async function fetchLiveStockAndDebtTotals() {
+    // 1. Merchandise Stock: active shelf stock (WHERE stock > 0) + queued FIFO StockBatch (WHERE remainingQty > 0)
+    const [activeRows, batchRows, customerCreditRows, supplierDebtRows] = await Promise.all([
+        prisma.$queryRawUnsafe(`
+            SELECT
+                COALESCE(SUM(stock), 0) AS qty,
+                COALESCE(SUM(stock * costPrice), 0) AS buying,
+                COALESCE(SUM(stock * sellingPrice), 0) AS selling,
+                COUNT(*) AS itemCount
+            FROM Product
+            WHERE stock > 0
+        `),
+        prisma.$queryRawUnsafe(`
+            SELECT
+                COALESCE(SUM(remainingQty), 0) AS qty,
+                COALESCE(SUM(remainingQty * costPrice), 0) AS buying,
+                COALESCE(SUM(remainingQty * sellingPrice), 0) AS selling,
+                COUNT(*) AS batchCount
+            FROM StockBatch
+            WHERE remainingQty > 0
+        `),
+        prisma.$queryRawUnsafe(`
+            SELECT
+                COALESCE(SUM(balance), 0) AS totalCredits,
+                COUNT(*) AS debtorCount
+            FROM (
+                SELECT
+                    customerId,
+                    SUM(CASE WHEN type = 'DEBT' THEN amount ELSE -amount END) AS balance
+                FROM CreditDebt
+                GROUP BY customerId
+                HAVING balance > 0.0001
+            )
+        `),
+        prisma.$queryRawUnsafe(`
+            SELECT
+                COALESCE(SUM(unpaid), 0) AS totalUnpaid,
+                COUNT(*) AS creditorCount
+            FROM (
+                SELECT
+                    supplierId,
+                    SUM(totalAmount - paidAmount) AS unpaid
+                FROM Purchase
+                GROUP BY supplierId
+                HAVING unpaid > 0.0001
+            )
+        `),
+    ]);
+
+    const activeQty = roundMoney(Number(activeRows[0]?.qty || 0));
+    const activeBuying = roundMoney(Number(activeRows[0]?.buying || 0));
+    const activeSelling = roundMoney(Number(activeRows[0]?.selling || 0));
+    const activeItemCount = Number(activeRows[0]?.itemCount || 0);
+
+    const queuedQty = roundMoney(Number(batchRows[0]?.qty || 0));
+    const queuedBuying = roundMoney(Number(batchRows[0]?.buying || 0));
+    const queuedSelling = roundMoney(Number(batchRows[0]?.selling || 0));
+    const queuedBatchCount = Number(batchRows[0]?.batchCount || 0);
+
+    const totalQty = roundMoney(activeQty + queuedQty);
+    const totalBuying = roundMoney(activeBuying + queuedBuying);
+    const totalSelling = roundMoney(activeSelling + queuedSelling);
+
+    const customerCredits = roundMoney(Number(customerCreditRows[0]?.totalCredits || 0));
+    const customerDebtorsCount = Number(customerCreditRows[0]?.debtorCount || 0);
+    const supplierDebts = roundMoney(Number(supplierDebtRows[0]?.totalUnpaid || 0));
+    const supplierCreditorsCount = Number(supplierDebtRows[0]?.creditorCount || 0);
+
+    return {
+        activeQty,
+        activeBuying,
+        activeSelling,
+        activeItemCount,
+        queuedQty,
+        queuedBuying,
+        queuedSelling,
+        queuedBatchCount,
+        totalQty,
+        totalBuying,
+        totalSelling,
+        customerCredits,
+        customerDebtorsCount,
+        supplierDebts,
+        supplierCreditorsCount,
+    };
+}
+
+ipcMain.handle("get-inventory-summary", async () => {
+    const [totals, settings] = await Promise.all([
+        fetchLiveStockAndDebtTotals(),
+        getOrCreateZakatSettings(),
+    ]);
+    const zakatPreview = computeMarwZakatServer({
+        goldPricePerGram: settings.goldPricePerGram,
+        useCustomNisab: settings.useCustomNisab,
+        nisabDa: settings.nisabDa,
+        valuationMode: settings.valuationMode,
+        stockSellingValue: totals.totalSelling,
+        stockBuyingValue: totals.totalBuying,
+        cashAndBank: 0,
+        customerCredits: totals.customerCredits,
+        doubtfulCredits: 0,
+        supplierDebts: totals.supplierDebts,
+        otherDueBills: 0,
+        deductDebts: settings.deductDebts,
+    });
+    return {
+        ...totals,
+        zakatPreview,
+    };
+});
+
+ipcMain.handle("get-zakat-data", async () => {
+    const [settings, liveAssets, snapshots] = await Promise.all([
+        getOrCreateZakatSettings(),
+        fetchLiveStockAndDebtTotals(),
+        prisma.zakatSnapshot.findMany({
+            orderBy: [{ snapshotDate: 'desc' }, { id: 'desc' }],
+            take: 100,
+        }),
+    ]);
+    return {
+        nisabGoldGrams: MARW_NISAB_GOLD_GRAMS,
+        defaultGoldPricePerGram: MARW_DEFAULT_GOLD_PRICE_DA,
+        defaultNisabDa: MARW_DEFAULT_NISAB_DA,
+        settings,
+        liveAssets,
+        snapshots,
+    };
+});
+
+ipcMain.handle("save-zakat-settings", async (event, rawData = {}) => {
+    const goldPricePerGram = roundMoney(Number(rawData.goldPricePerGram));
+    if (!Number.isFinite(goldPricePerGram) || goldPricePerGram <= 0) {
+        throw new Error("Prix du gramme d'or invalide / سعر غرام الذهب غير صالح");
+    }
+    const useCustomNisab = Boolean(rawData.useCustomNisab);
+    const computedNisab = roundMoney(MARW_NISAB_GOLD_GRAMS * goldPricePerGram);
+    const nisabDa = useCustomNisab
+        ? roundMoney(Number(rawData.nisabDa))
+        : computedNisab;
+    if (!Number.isFinite(nisabDa) || nisabDa <= 0) {
+        throw new Error("Seuil du Nisab invalide / قيمة النصاب غير صالحة");
+    }
+    const valuationMode = rawData.valuationMode === 'buying' ? 'buying' : 'selling';
+    const deductDebts = rawData.deductDebts !== false;
+    const hawlDate = rawData.hawlDate ? String(rawData.hawlDate).trim().slice(0, 40) : null;
+
+    const saved = await prisma.zakatSettings.upsert({
+        where: { id: 1 },
+        update: {
+            goldPricePerGram,
+            nisabDa,
+            useCustomNisab,
+            valuationMode,
+            deductDebts,
+            hawlDate,
+        },
+        create: {
+            id: 1,
+            goldPricePerGram,
+            nisabDa,
+            useCustomNisab,
+            valuationMode,
+            deductDebts,
+            hawlDate,
+        },
+    });
+    return saved;
+});
+
+ipcMain.handle("save-zakat-snapshot", async (event, rawData = {}) => {
+    const settings = await getOrCreateZakatSettings();
+    const live = await fetchLiveStockAndDebtTotals();
+
+    const goldPricePerGram = rawData.goldPricePerGram !== undefined
+        ? roundMoney(Number(rawData.goldPricePerGram))
+        : settings.goldPricePerGram;
+    const useCustomNisab = rawData.useCustomNisab !== undefined
+        ? Boolean(rawData.useCustomNisab)
+        : settings.useCustomNisab;
+    const customNisab = rawData.nisabDa !== undefined
+        ? roundMoney(Number(rawData.nisabDa))
+        : settings.nisabDa;
+    const valuationMode = rawData.valuationMode === 'buying' ? 'buying' : 'selling';
+    const deductDebts = rawData.deductDebts !== undefined ? Boolean(rawData.deductDebts) : settings.deductDebts;
+
+    const cashAndBank = Math.max(0, roundMoney(Number(rawData.cashAndBank || 0)));
+    const doubtfulCredits = Math.max(0, roundMoney(Number(rawData.doubtfulCredits || 0)));
+    const otherDueBills = Math.max(0, roundMoney(Number(rawData.otherDueBills || 0)));
+
+    const stockSellingValue = rawData.stockSellingValue !== undefined ? Math.max(0, roundMoney(Number(rawData.stockSellingValue))) : live.totalSelling;
+    const stockBuyingValue = rawData.stockBuyingValue !== undefined ? Math.max(0, roundMoney(Number(rawData.stockBuyingValue))) : live.totalBuying;
+    const customerCredits = rawData.customerCredits !== undefined ? Math.max(0, roundMoney(Number(rawData.customerCredits))) : live.customerCredits;
+    const supplierDebts = rawData.supplierDebts !== undefined ? Math.max(0, roundMoney(Number(rawData.supplierDebts))) : live.supplierDebts;
+
+    const calc = computeMarwZakatServer({
+        goldPricePerGram,
+        useCustomNisab,
+        nisabDa: customNisab,
+        valuationMode,
+        stockSellingValue,
+        stockBuyingValue,
+        cashAndBank,
+        customerCredits,
+        doubtfulCredits,
+        supplierDebts,
+        otherDueBills,
+        deductDebts,
+    });
+
+    const now = new Date();
+    const gregorianYear = parseInt(rawData.gregorianYear, 10) || now.getFullYear();
+    const hijriYear = rawData.hijriYear ? String(rawData.hijriYear).trim().slice(0, 30) : null;
+    const note = rawData.note ? String(rawData.note).trim().slice(0, 300) : null;
+    const userId = rawData.userId ? parseInt(rawData.userId, 10) : null;
+
+    const created = await prisma.zakatSnapshot.create({
+        data: {
+            snapshotDate: now,
+            hijriYear,
+            gregorianYear,
+            goldPricePerGram: calc.goldPricePerGram,
+            nisabDa: calc.nisabThreshold,
+            valuationMode: calc.valuationMode,
+            stockValue: calc.stockValue,
+            cashAndBank: calc.cashAndBank,
+            customerCredits: calc.customerCredits,
+            doubtfulCredits: calc.doubtfulCredits,
+            collectableCredits: calc.collectableCredits,
+            supplierDebts: calc.supplierDebts,
+            otherDueBills: calc.otherDueBills,
+            deductDebts: calc.deductDebts,
+            totalDeductions: calc.totalDeductions,
+            netWealth: calc.netWealth,
+            isAboveNisab: calc.isAboveNisab,
+            zakatDue: calc.zakatDue,
+            isPaid: false,
+            note,
+        },
+    });
+
+    await prisma.auditLog.create({
+        data: {
+            action: 'ZAKAT_SNAPSHOT',
+            details: `Bilan Zakat ${hijriYear || gregorianYear} — Assiette: ${calc.netWealth} DA | Nisab: ${calc.nisabThreshold} DA | Zakat due: ${calc.zakatDue} DA`,
+            userId,
+        },
+    });
+
+    return created;
+});
+
+ipcMain.handle("toggle-zakat-snapshot-paid", async (event, { id, isPaid, userId = null } = {}) => {
+    const snapId = parseInt(id, 10);
+    if (!Number.isInteger(snapId)) throw new Error("Bilan introuvable");
+    const nextPaid = Boolean(isPaid);
+    const updated = await prisma.zakatSnapshot.update({
+        where: { id: snapId },
+        data: {
+            isPaid: nextPaid,
+            paidAt: nextPaid ? new Date() : null,
+        },
+    });
+    await prisma.auditLog.create({
+        data: {
+            action: 'ZAKAT_STATUS',
+            details: `Bilan Zakat #${snapId} marqué comme ${nextPaid ? 'PAYÉE' : 'EN ATTENTE'} (${updated.zakatDue} DA)`,
+            userId: userId ? parseInt(userId, 10) : null,
+        },
+    });
+    return updated;
+});
+
+ipcMain.handle("delete-zakat-snapshot", async (event, arg) => {
+    const snapId = typeof arg === 'object' ? parseInt(arg?.id, 10) : parseInt(arg, 10);
+    const userId = typeof arg === 'object' && arg?.userId ? parseInt(arg.userId, 10) : null;
+    if (!Number.isInteger(snapId)) throw new Error("Bilan introuvable");
+    await prisma.zakatSnapshot.delete({ where: { id: snapId } });
+    await prisma.auditLog.create({
+        data: {
+            action: 'DELETE_ZAKAT_SNAPSHOT',
+            details: `Suppression du bilan Zakat #${snapId}`,
+            userId,
+        },
+    });
+    return true;
+});
 

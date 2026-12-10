@@ -1,16 +1,28 @@
 import { useState, useEffect, useRef } from 'react';
-import { ImagePlus, Trash2, CheckCircle2, RotateCcw } from 'lucide-react';
+import { ImagePlus, Trash2, CheckCircle2, RotateCcw, Pin, PlusCircle, Wand2 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
 import { normalizeScannedBarcode } from '../../utils/barcode';
 
-export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct }) {
+export default function AddProductModal({
+  isOpen,
+  onClose,
+  onAdd,
+  onSaved,
+  editingProduct,
+  initialBarcode = '',
+  initialName = '',
+  allowSaveAndNext = false,
+  stockHint = '',
+}) {
   const { t, tr, currency } = useAppContext();
   const [errorMsg, setErrorMsg] = useState('');
+  const [savedNotice, setSavedNotice] = useState('');
   const [matchedExisting, setMatchedExisting] = useState(null);
   const [tempUploadedImage, setTempUploadedImage] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isGeneratingBarcode, setIsGeneratingBarcode] = useState(false);
 
   const [formData, setFormData] = useState({
     name: '',
@@ -20,15 +32,19 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
     stock: '',
     alertStock: '5',
     imagePath: '',
+    isPinned: false,
   });
 
+  const nameInputRef = useRef(null);
   const sellingPriceRef = useRef(null);
   const barcodeInputRef = useRef(null);
 
   const activeTarget = editingProduct || matchedExisting;
 
   useEffect(() => {
+    if (!isOpen) return;
     setErrorMsg('');
+    setSavedNotice('');
     setMatchedExisting(null);
     setTempUploadedImage(null);
     if (editingProduct) {
@@ -40,19 +56,25 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
         stock: editingProduct.stock?.toString() || '',
         alertStock: editingProduct.alertStock?.toString() || '5',
         imagePath: editingProduct.imagePath || '',
+        isPinned: Boolean(editingProduct.isPinned),
       });
     } else {
+      const cleanInitBarcode = normalizeScannedBarcode(initialBarcode || '');
       setFormData({
-        name: '',
-        barcode: '',
+        name: initialName || '',
+        barcode: cleanInitBarcode,
         costPrice: '',
         sellingPrice: '',
         stock: '',
         alertStock: '5',
         imagePath: '',
+        isPinned: false,
       });
+      if (cleanInitBarcode) {
+        setTimeout(() => nameInputRef.current?.focus(), 60);
+      }
     }
-  }, [editingProduct, isOpen]);
+  }, [editingProduct, isOpen, initialBarcode, initialName]);
 
   const loadExistingIntoForm = (found) => {
     setMatchedExisting(found);
@@ -65,6 +87,7 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
       stock: found.stock ? found.stock.toString() : prev.stock,
       alertStock: found.alertStock?.toString() || '5',
       imagePath: prev.imagePath || found.imagePath || '',
+      isPinned: Boolean(found.isPinned),
     }));
     setTimeout(() => sellingPriceRef.current?.focus(), 60);
   };
@@ -146,13 +169,51 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
       stock: '',
       alertStock: '5',
       imagePath: '',
+      isPinned: false,
     });
     setTimeout(() => barcodeInputRef.current?.focus(), 40);
   };
 
-  const handleSubmit = async (e) => {
+  const applyMarginPreset = (pct) => {
+    const cost = parseFloat(formData.costPrice);
+    if (!Number.isFinite(cost) || cost <= 0) return;
+    const raw = cost * (1 + pct / 100);
+    // Clean Algerian pricing: round up to nearest 5 DA if >= 20 DA, otherwise integer
+    const rounded = raw >= 20 ? Math.ceil(raw / 5) * 5 : Math.ceil(raw);
+    setFormData((prev) => ({ ...prev, sellingPrice: String(rounded) }));
+  };
+
+  const handleGenerateBarcode = async () => {
+    if (!window.electronAPI?.generateUniqueBarcode || isGeneratingBarcode) return;
+    setIsGeneratingBarcode(true);
+    setErrorMsg('');
+    try {
+      const res = await window.electronAPI.generateUniqueBarcode();
+      if (res?.barcode) {
+        if (matchedExisting) setMatchedExisting(null);
+        setFormData((prev) => ({ ...prev, barcode: res.barcode }));
+        if (!formData.name.trim()) {
+          setTimeout(() => nameInputRef.current?.focus(), 40);
+        }
+      }
+    } catch (err) {
+      console.error('Barcode generation failed:', err);
+      setErrorMsg(
+        tr(
+          'تعذر توليد باركود جديد',
+          'Impossible de générer un code-barres unique',
+          'Failed to generate a unique barcode'
+        )
+      );
+    } finally {
+      setIsGeneratingBarcode(false);
+    }
+  };
+
+  const handleSubmit = async (e, { keepOpen = false } = {}) => {
     if (e) e.preventDefault();
     setErrorMsg('');
+    setSavedNotice('');
     const normalizedBarcode = normalizeScannedBarcode(formData.barcode);
     const data = {
       name: formData.name.trim(),
@@ -162,6 +223,7 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
       stock: parseFloat(formData.stock) || 0,
       alertStock: parseFloat(formData.alertStock) || 5,
       imagePath: formData.imagePath || null,
+      isPinned: Boolean(formData.isPinned),
     };
 
     if (!data.name) {
@@ -199,8 +261,31 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
         }
 
         setTempUploadedImage(null);
-        onAdd();
-        onClose();
+        if (typeof onSaved === 'function') onSaved(res);
+        if (typeof onAdd === 'function') onAdd(res);
+        if (keepOpen && !editingProduct) {
+          setMatchedExisting(null);
+          setSavedNotice(
+            tr(
+              `تم حفظ « ${res?.name || data.name} » ✓ — جاهز للمنتج التالي`,
+              `« ${res?.name || data.name} » enregistré ✓ — prêt pour le suivant`,
+              `Saved "${res?.name || data.name}" ✓ — ready for next item`
+            )
+          );
+          setFormData({
+            name: '',
+            barcode: '',
+            costPrice: '',
+            sellingPrice: '',
+            stock: '',
+            alertStock: '5',
+            imagePath: '',
+            isPinned: false,
+          });
+          setTimeout(() => barcodeInputRef.current?.focus(), 40);
+        } else {
+          onClose();
+        }
       } catch (err) {
         console.error(err);
         setErrorMsg(
@@ -225,14 +310,25 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
       <button
         type="button"
         onClick={handleCloseClean}
-        className="flex-1 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 px-4 py-3 rounded-xl font-bold transition-all"
+        className="px-4 py-3 bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 rounded-xl font-bold transition-all"
       >
         {t('cancel')}
       </button>
+      {allowSaveAndNext && !editingProduct && (
+        <button
+          type="button"
+          disabled={isSaving}
+          onClick={() => handleSubmit(null, { keepOpen: true })}
+          className="flex-1 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-3 rounded-xl font-bold transition-all shadow-md active:scale-[0.98] flex items-center justify-center gap-1.5 text-sm"
+        >
+          <PlusCircle className="w-4 h-4" />
+          {tr('حفظ وإضافة التالي', 'Enregistrer & Suivant', 'Save & Next')}
+        </button>
+      )}
       <button
         type="button"
         disabled={isSaving}
-        onClick={handleSubmit}
+        onClick={(e) => handleSubmit(e, { keepOpen: false })}
         className="flex-1 bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white px-4 py-3 rounded-xl font-bold transition-all shadow-lg shadow-brand-500/20 active:scale-[0.98]"
       >
         {activeTarget ? tr('تحديث المنتج', 'Mettre à jour', 'Update Product') : t('save')}
@@ -288,6 +384,13 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
           </div>
         )}
 
+        {savedNotice && (
+          <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{savedNotice}</span>
+          </div>
+        )}
+
         {errorMsg && (
           <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/10 text-red-600 dark:text-red-400 text-xs font-bold">
             {errorMsg}
@@ -335,35 +438,51 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
 
         <div>
           <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider">{t('barcode')}</label>
-          <input
-            ref={barcodeInputRef}
-            type="text"
-            name="barcode"
-            autoFocus={!editingProduct}
-            value={formData.barcode}
-            onChange={(e) => {
-              if (matchedExisting) setMatchedExisting(null);
-              handleChange(e);
-            }}
-            onBlur={() => {
-              const cleaned = normalizeScannedBarcode(formData.barcode);
-              if (cleaned && cleaned !== formData.barcode.trim()) {
-                setFormData((prev) => ({ ...prev, barcode: cleaned }));
-              }
-              if (!editingProduct && !matchedExisting) checkExistingBarcode(cleaned);
-            }}
-            onKeyDown={async (e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                const found = await checkExistingBarcode(formData.barcode);
-                if (!found) {
-                  document.getElementById('product-name-input')?.focus();
+          <div className="flex items-stretch gap-2">
+            <input
+              ref={barcodeInputRef}
+              type="text"
+              name="barcode"
+              autoFocus={!editingProduct}
+              value={formData.barcode}
+              onChange={(e) => {
+                if (matchedExisting) setMatchedExisting(null);
+                handleChange(e);
+              }}
+              onBlur={() => {
+                const cleaned = normalizeScannedBarcode(formData.barcode);
+                if (cleaned && cleaned !== formData.barcode.trim()) {
+                  setFormData((prev) => ({ ...prev, barcode: cleaned }));
                 }
-              }
-            }}
-            className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 font-mono text-lg transition-all"
-            placeholder={tr('مرر الباركود هنا...', 'Scanner le code-barres ici...', 'Scan barcode here...')}
-          />
+                if (!editingProduct && !matchedExisting) checkExistingBarcode(cleaned);
+              }}
+              onKeyDown={async (e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  const found = await checkExistingBarcode(formData.barcode);
+                  if (!found) {
+                    document.getElementById('product-name-input')?.focus();
+                  }
+                }
+              }}
+              className="flex-1 min-w-0 bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 font-mono text-lg transition-all"
+              placeholder={tr('مرر الباركود هنا...', 'Scanner le code-barres ici...', 'Scan barcode here...')}
+            />
+            <button
+              type="button"
+              disabled={isGeneratingBarcode}
+              onClick={handleGenerateBarcode}
+              title={tr(
+                'توليد باركود داخلي فريد تلقائياً للمنتجات بدون باركود',
+                'Générer automatiquement un code-barres interne EAN-13 unique',
+                'Auto-generate a unique internal EAN-13 barcode'
+              )}
+              className="px-4 py-3 rounded-2xl bg-brand-50 dark:bg-brand-500/15 hover:bg-brand-100 dark:hover:bg-brand-500/25 border border-brand-200 dark:border-brand-500/30 text-brand-700 dark:text-brand-300 font-bold text-xs flex items-center gap-1.5 shrink-0 transition-all active:scale-[0.98] disabled:opacity-50"
+            >
+              <Wand2 className="w-4 h-4 shrink-0" />
+              <span>{tr('توليد', 'Générer', 'Generate')}</span>
+            </button>
+          </div>
         </div>
 
         <div>
@@ -371,6 +490,7 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
             {t('product_name')} *
           </label>
           <input
+            ref={nameInputRef}
             id="product-name-input"
             type="text"
             name="name"
@@ -397,9 +517,25 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
             />
           </div>
           <div>
-            <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider">
-              {t('selling_price')} ({currency}) *
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">
+                {t('selling_price')} ({currency}) *
+              </label>
+              {parseFloat(formData.costPrice) > 0 && (
+                <div className="flex items-center gap-1">
+                  {[15, 20, 25, 30].map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => applyMarginPreset(pct)}
+                      className="px-1.5 py-0.5 rounded-md bg-brand-50 dark:bg-brand-500/15 hover:bg-brand-500 hover:text-white text-brand-700 dark:text-brand-300 text-[10px] font-black transition-colors"
+                    >
+                      +{pct}%
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
             <input
               ref={sellingPriceRef}
               type="number"
@@ -425,6 +561,7 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
               onChange={handleChange}
               className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 font-bold"
             />
+            {stockHint && <p className="text-[10px] text-slate-400 mt-1 font-semibold">{stockHint}</p>}
           </div>
           <div>
             <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider">{t('alert_limit')}</label>
@@ -438,6 +575,23 @@ export default function AddProductModal({ isOpen, onClose, onAdd, editingProduct
             />
           </div>
         </div>
+
+        <label className="flex items-center justify-between gap-3 p-3 rounded-2xl bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 cursor-pointer select-none">
+          <span className="flex items-center gap-2 text-xs font-bold text-slate-700 dark:text-slate-200">
+            <Pin className="w-4 h-4 text-brand-500" />
+            {tr(
+              'تثبيت المنتج في شاشة الكاسة (وصول سريع)',
+              'Épingler cet article dans les favoris de la Caisse (POS)',
+              'Pin product to POS Quick-Access Favorites'
+            )}
+          </span>
+          <input
+            type="checkbox"
+            checked={Boolean(formData.isPinned)}
+            onChange={(e) => setFormData((prev) => ({ ...prev, isPinned: e.target.checked }))}
+            className="w-4 h-4 accent-brand-500 cursor-pointer"
+          />
+        </label>
         <button type="submit" className="hidden" />
       </form>
     </Modal>
