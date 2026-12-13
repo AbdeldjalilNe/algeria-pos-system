@@ -16,6 +16,7 @@ import {
   Zap,
   Printer,
   Scale,
+  Percent,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import AddProductModal from './AddProductModal';
@@ -26,6 +27,7 @@ import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 import { playBeep } from '../../utils/sound';
 import { formatDzd } from '../../utils/zakat';
+import { normalizeRemise, hasProductRemise, getEffectiveSellingPrice, formatRemiseBadge } from '../../utils/pricing';
 
 const PAGE_SIZE = 50;
 
@@ -43,13 +45,20 @@ export default function InventoryView() {
   const [totalCatalog, setTotalCatalog] = useState(0);
   const [pricedCount, setPricedCount] = useState(0);
   const [pinnedCount, setPinnedCount] = useState(0);
+  const [discountedCount, setDiscountedCount] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
   const [inventorySummary, setInventorySummary] = useState(null);
 
   // Feature 4: Inline quick-edit state for scanned / selected product row (Admin only)
   const [activeRowId, setActiveRowId] = useState(null);
-  const [inlineDraft, setInlineDraft] = useState({ costPrice: '', sellingPrice: '', stock: '' });
+  const [inlineDraft, setInlineDraft] = useState({
+    costPrice: '',
+    sellingPrice: '',
+    stock: '',
+    discountType: 'PERCENT',
+    discountValue: '',
+  });
   const [inlineSaving, setInlineSaving] = useState(false);
   const [savedFlashId, setSavedFlashId] = useState(null);
   const [statusToast, setStatusToast] = useState('');
@@ -58,6 +67,7 @@ export default function InventoryView() {
   const [previewProduct, setPreviewProduct] = useState(null);
   const [batchModalProduct, setBatchModalProduct] = useState(null);
   const [batchActionBusy, setBatchActionBusy] = useState(false);
+  const [pendingBatchConfirm, setPendingBatchConfirm] = useState(null); // { batchId, type: 'promote' | 'delete' }
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingProduct, setEditingProduct] = useState(null);
@@ -68,6 +78,7 @@ export default function InventoryView() {
   const inlineCostRef = useRef(null);
   const inlineSellRef = useRef(null);
   const inlineStockRef = useRef(null);
+  const inlineDiscountRef = useRef(null);
   const inlineFieldPreRef = useRef({ field: null, value: '' });
   const toastTimerRef = useRef(null);
 
@@ -130,6 +141,7 @@ export default function InventoryView() {
       setTotalCatalog(res.totalCatalog || 0);
       setPricedCount(res.pricedCount || 0);
       setPinnedCount(res.pinnedCount || 0);
+      setDiscountedCount(res.discountedCount || 0);
       setTotalPages(res.totalPages || 1);
     } catch (err) {
       console.error('Failed to load products:', err);
@@ -142,21 +154,25 @@ export default function InventoryView() {
     loadProducts();
   }, [loadProducts]);
 
-  // Activate inline quick-edit on a product row (Buying Price, Selling Price, Quantity)
+  // Activate inline quick-edit on a product row (Buying Price, Selling Price, Quantity, Remise)
   const activateInlineEdit = useCallback(
     (product, focusField = 'costPrice') => {
       if (!isAdmin || !product) return;
+      const hasDisc = hasProductRemise(product);
       setActiveRowId(product.id);
       setInlineDraft({
         costPrice: String(product.costPrice ?? 0),
         sellingPrice: String(product.sellingPrice ?? 0),
         stock: String(product.stock ?? 0),
+        discountType: hasDisc ? product.discountType : 'PERCENT',
+        discountValue: hasDisc ? String(product.discountValue) : '',
       });
       setTimeout(() => {
         const refMap = {
           costPrice: inlineCostRef.current,
           sellingPrice: inlineSellRef.current,
           stock: inlineStockRef.current,
+          discountValue: inlineDiscountRef.current,
         };
         const target = refMap[focusField] || inlineCostRef.current;
         if (target) {
@@ -171,7 +187,7 @@ export default function InventoryView() {
   const cancelInlineEdit = useCallback(
     (refocusScan = true) => {
       setActiveRowId(null);
-      setInlineDraft({ costPrice: '', sellingPrice: '', stock: '' });
+      setInlineDraft({ costPrice: '', sellingPrice: '', stock: '', discountType: 'PERCENT', discountValue: '' });
       if (refocusScan) focusScanBar(true);
     },
     [focusScanBar]
@@ -184,11 +200,15 @@ export default function InventoryView() {
       const costPrice = parseFloat(draft.costPrice);
       const sellingPrice = parseFloat(draft.sellingPrice);
       const stock = parseFloat(draft.stock);
+      const cleanDiscount = normalizeRemise(draft.discountType, draft.discountValue);
 
       if (!Number.isFinite(costPrice) || costPrice < 0 || !Number.isFinite(sellingPrice) || sellingPrice < 0 || !Number.isFinite(stock)) {
         showToast(tr('يرجى إدخال أرقام صحيحة', 'Veuillez saisir des valeurs numériques valides', 'Please enter valid numbers'));
         return false;
       }
+
+      const prevItem = products.find((p) => p.id === activeRowId);
+      const hadDiscountBefore = hasProductRemise(prevItem);
 
       setInlineSaving(true);
       try {
@@ -197,8 +217,19 @@ export default function InventoryView() {
           costPrice,
           sellingPrice,
           stock,
+          discountType: cleanDiscount.discountType,
+          discountValue: cleanDiscount.discountValue,
         });
-        setProducts((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+        const hasDiscountAfter = hasProductRemise(updated);
+        setProducts((prev) => {
+          if (filter === 'discounted' && !hasDiscountAfter) {
+            return prev.filter((p) => p.id !== updated.id);
+          }
+          return prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p));
+        });
+        if (hadDiscountBefore !== hasDiscountAfter) {
+          setDiscountedCount((c) => Math.max(0, c + (hasDiscountAfter ? 1 : -1)));
+        }
         loadSummary();
         setSavedFlashId(updated.id);
         setTimeout(() => setSavedFlashId((cur) => (cur === updated.id ? null : cur)), 1600);
@@ -220,7 +251,7 @@ export default function InventoryView() {
         setInlineSaving(false);
       }
     },
-    [isAdmin, activeRowId, inlineSaving, inlineDraft, showToast, tr, t, focusScanBar, loadSummary]
+    [isAdmin, activeRowId, inlineSaving, inlineDraft, products, filter, showToast, tr, t, focusScanBar, loadSummary]
   );
 
   // Surface a scanned barcode immediately at the top & activate inline edit (Admin)
@@ -299,7 +330,7 @@ export default function InventoryView() {
     }
     window.dispatchEvent(
       new CustomEvent('trigger-barcode-print', {
-        detail: { data: prod, copies: 1 },
+        detail: { data: { ...prod, sellingPrice: getEffectiveSellingPrice(prod) }, copies: 1 },
       })
     );
   };
@@ -390,7 +421,9 @@ export default function InventoryView() {
     try {
       const updated = await window.electronAPI.promoteStockBatch({ batchId, userId: user?.id || null });
       setProducts((prev) => prev.map((p) => (p.id === updated.id ? { ...p, ...updated } : p)));
+      setPendingBatchConfirm(null);
       setBatchModalProduct(updated.batches?.length > 0 ? updated : null);
+      loadSummary();
       showToast(
         tr(
           `تم تفعيل الدفعة لـ "${updated.name}" (${updated.sellingPrice} ${currency}) ✓`,
@@ -411,6 +444,7 @@ export default function InventoryView() {
     setBatchActionBusy(true);
     try {
       await window.electronAPI.deleteStockBatch({ batchId, userId: user?.id || null });
+      setPendingBatchConfirm(null);
       setProducts((prev) =>
         prev.map((p) =>
           p.id === productId ? { ...p, batches: (p.batches || []).filter((b) => b.id !== batchId) } : p
@@ -421,6 +455,7 @@ export default function InventoryView() {
         const nextBatches = (cur.batches || []).filter((b) => b.id !== batchId);
         return nextBatches.length > 0 ? { ...cur, batches: nextBatches } : null;
       });
+      loadSummary();
       showToast(tr('تم حذف الدفعة المعلقة', 'Lot en attente supprimé', 'Queued batch deleted'));
     } catch (err) {
       showToast(err.message || t('error'));
@@ -531,6 +566,7 @@ export default function InventoryView() {
   const filterTabs = [
     { id: 'all', label: tr('الكل', 'Tous', 'All'), count: totalCatalog },
     { id: 'pinned', label: tr('📌 المثبتة', '📌 Favoris', '📌 Pinned'), count: pinnedCount },
+    { id: 'discounted', label: tr('% في التخفيض', '% En remise', '% Promo'), count: discountedCount },
     { id: 'priced', label: tr('بها سعر', 'Avec prix', 'Priced'), count: pricedCount },
     { id: 'in_stock', label: tr('متوفرة', 'En stock', 'In Stock') },
     { id: 'low_stock', label: tr('مخزون منخفض', 'Stock bas', 'Low Stock') },
@@ -667,13 +703,14 @@ export default function InventoryView() {
                 <th className="p-3.5 text-start">{t('buying_price')}</th>
                 <th className="p-3.5 text-start">{t('selling_price')}</th>
                 <th className="p-3.5 text-start">{t('stock_qty')}</th>
+                <th className="p-3.5 text-center">{tr('التخفيض', 'Remise', 'Discount')}</th>
                 {isAdmin && <th className="p-3.5 text-center">{t('actions')}</th>}
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200 dark:divide-slate-700">
               {loading ? (
                 <tr>
-                  <td colSpan={isAdmin ? 6 : 5} className="p-10 text-center text-slate-400 font-bold">
+                  <td colSpan={isAdmin ? 7 : 6} className="p-10 text-center text-slate-400 font-bold">
                     {t('loading')}
                   </td>
                 </tr>
@@ -774,9 +811,20 @@ export default function InventoryView() {
                             className="w-24 px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border-2 border-brand-500 text-brand-600 dark:text-brand-400 font-black text-sm outline-none shadow-xs"
                           />
                         ) : p.sellingPrice > 0 ? (
-                          <span className="text-brand-600 dark:text-brand-400">
-                            {p.sellingPrice} <span className="text-[10px]">{currency}</span>
-                          </span>
+                          hasProductRemise(p) ? (
+                            <div className="flex flex-col leading-tight">
+                              <span className="text-[11px] line-through text-slate-400">
+                                {p.sellingPrice} {currency}
+                              </span>
+                              <span className="text-amber-600 dark:text-amber-400 font-black">
+                                {getEffectiveSellingPrice(p)} <span className="text-[10px]">{currency}</span>
+                              </span>
+                            </div>
+                          ) : (
+                            <span className="text-brand-600 dark:text-brand-400">
+                              {p.sellingPrice} <span className="text-[10px]">{currency}</span>
+                            </span>
+                          )
                         ) : (
                           <span className="text-amber-500 text-xs font-sans">
                             {tr('غير محدد', 'Non défini', 'Not set')}
@@ -818,6 +866,7 @@ export default function InventoryView() {
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
+                                  setPendingBatchConfirm(null);
                                   setBatchModalProduct(p);
                                 }}
                                 title={tr('عرض وإدارة الدفعات المعلقة (FIFO)', 'Voir / gérer les lots FIFO en attente', 'View / manage queued FIFO batches')}
@@ -829,6 +878,106 @@ export default function InventoryView() {
                               </button>
                             )}
                           </div>
+                        )}
+                      </td>
+
+                      {/* Persistent Product Remise / Promo Column (Inline Quick-Edit) */}
+                      <td className="p-3 text-center" onClick={(e) => e.stopPropagation()}>
+                        {isInlineActive ? (
+                          <div className="inline-flex flex-col items-center gap-1">
+                            <div className="inline-flex items-center gap-1">
+                              <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-0.5 text-[10px] font-black">
+                                <button
+                                  type="button"
+                                  onClick={() => setInlineDraft((d) => ({ ...d, discountType: 'PERCENT' }))}
+                                  className={`px-1.5 py-0.5 rounded-md ${
+                                    inlineDraft.discountType === 'PERCENT' ? 'bg-amber-500 text-white' : 'text-slate-500'
+                                  }`}
+                                >
+                                  %
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setInlineDraft((d) => ({ ...d, discountType: 'AMOUNT' }))}
+                                  className={`px-1.5 py-0.5 rounded-md ${
+                                    inlineDraft.discountType === 'AMOUNT' ? 'bg-amber-500 text-white' : 'text-slate-500'
+                                  }`}
+                                >
+                                  {currency}
+                                </button>
+                              </div>
+                              <input
+                                ref={inlineDiscountRef}
+                                data-scanner-guard="true"
+                                type="number"
+                                step="any"
+                                min="0"
+                                max={inlineDraft.discountType === 'PERCENT' ? '100' : undefined}
+                                placeholder="0"
+                                value={inlineDraft.discountValue}
+                                onFocus={(e) => {
+                                  inlineFieldPreRef.current = { field: 'discountValue', value: inlineDraft.discountValue };
+                                  e.target.select();
+                                }}
+                                onChange={(e) => setInlineDraft((d) => ({ ...d, discountValue: e.target.value }))}
+                                onKeyDown={handleInlineKeyDown}
+                                className="w-16 text-center px-2 py-1 rounded-xl bg-white dark:bg-slate-900 border-2 border-amber-400 text-amber-700 dark:text-amber-300 font-mono font-black text-xs outline-none"
+                              />
+                              {Number(inlineDraft.discountValue) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setInlineDraft((d) => ({ ...d, discountValue: '' }))}
+                                  title={tr('إلغاء التخفيض', 'Retirer la remise', 'Clear discount')}
+                                  className="p-1 text-red-500 hover:bg-red-50 dark:hover:bg-red-500/15 rounded-lg"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                            {Number(inlineDraft.discountValue) > 0 && Number(inlineDraft.sellingPrice) > 0 && (
+                              <span className="text-[10px] font-mono font-black text-amber-600 dark:text-amber-400">
+                                → {getEffectiveSellingPrice({
+                                  sellingPrice: Number(inlineDraft.sellingPrice),
+                                  discountType: inlineDraft.discountType,
+                                  discountValue: Number(inlineDraft.discountValue),
+                                })}{' '}
+                                {currency}
+                              </span>
+                            )}
+                          </div>
+                        ) : hasProductRemise(p) ? (
+                          <button
+                            type="button"
+                            disabled={!isAdmin}
+                            onClick={() => isAdmin && activateInlineEdit(p, 'discountValue')}
+                            title={
+                              isAdmin
+                                ? tr('اضغط لتعديل أو إلغاء التخفيض', 'Cliquer pour modifier ou retirer la remise', 'Click to edit or clear discount')
+                                : ''
+                            }
+                            className={`inline-flex flex-col items-center px-2.5 py-1 rounded-xl bg-amber-100 dark:bg-amber-500/20 border border-amber-300 dark:border-amber-500/40 text-amber-800 dark:text-amber-300 transition-colors ${
+                              isAdmin ? 'hover:bg-amber-200 dark:hover:bg-amber-500/30 cursor-pointer' : 'cursor-default'
+                            }`}
+                          >
+                            <span className="text-[11px] font-black font-mono flex items-center gap-0.5">
+                              <Percent className="w-3 h-3" />
+                              {formatRemiseBadge(p, currency)}
+                            </span>
+                            <span className="text-[10px] font-mono font-bold text-amber-700 dark:text-amber-400">
+                              → {getEffectiveSellingPrice(p)} {currency}
+                            </span>
+                          </button>
+                        ) : isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => activateInlineEdit(p, 'discountValue')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 hover:border-amber-400 hover:text-amber-700 dark:hover:text-amber-300 text-slate-600 dark:text-slate-300 text-[11px] font-bold transition-colors shadow-2xs"
+                          >
+                            <Percent className="w-3 h-3" />
+                            <span>{tr('تخفيض', 'Remise', 'Promo')}</span>
+                          </button>
+                        ) : (
+                          <span className="text-slate-300 dark:text-slate-600 text-xs">—</span>
                         )}
                       </td>
 
@@ -908,7 +1057,7 @@ export default function InventoryView() {
               )}
               {!loading && products.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 6 : 5} className="p-10 text-center text-slate-400">
+                  <td colSpan={isAdmin ? 7 : 6} className="p-10 text-center text-slate-400">
                     {t('no_products')}
                   </td>
                 </tr>
@@ -1049,7 +1198,10 @@ export default function InventoryView() {
       {/* Queued FIFO Stock Batches Management Modal */}
       <Modal
         isOpen={!!batchModalProduct}
-        onClose={() => setBatchModalProduct(null)}
+        onClose={() => {
+          setBatchModalProduct(null);
+          setPendingBatchConfirm(null);
+        }}
         title={
           <span className="flex items-center gap-2">
             <Layers className="w-5 h-5 text-blue-500" />
@@ -1090,72 +1242,205 @@ export default function InventoryView() {
             </p>
 
             <div className="space-y-2.5">
-              {(batchModalProduct.batches || []).map((batch, idx) => (
-                <div
-                  key={batch.id}
-                  className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-500/10 border border-blue-200 dark:border-blue-500/30 flex flex-wrap items-center justify-between gap-3"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2">
-                      <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-black font-mono">
-                        #{idx + 1}
-                      </span>
-                      <span className="font-black font-mono text-sm text-slate-800 dark:text-white">
-                        +{batch.remainingQty} {tr('وحدة', 'unités', 'units')}
-                      </span>
-                      <span className="text-[11px] text-slate-400">
-                        {new Date(batch.createdAt).toLocaleDateString()}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-3 text-xs font-mono">
-                      <span className="text-slate-600 dark:text-slate-300">
-                        {tr('شراء:', 'Achat :', 'Cost:')} <strong>{batch.costPrice} {currency}</strong>
-                      </span>
-                      <span className="text-brand-600 dark:text-brand-400">
-                        {tr('بيع:', 'Vente :', 'Sell:')} <strong>{batch.sellingPrice} {currency}</strong>
-                      </span>
-                    </div>
-                  </div>
+              {(batchModalProduct.batches || []).map((batch, idx) => {
+                const isConfirmingPromote =
+                  pendingBatchConfirm?.batchId === batch.id && pendingBatchConfirm?.type === 'promote';
+                const isConfirmingDelete =
+                  pendingBatchConfirm?.batchId === batch.id && pendingBatchConfirm?.type === 'delete';
+                const activeStockNum = Math.max(0, Number(batchModalProduct.stock || 0));
+                const batchQtyNum = Number(batch.remainingQty || 0);
+                const mergedStock = Math.round((activeStockNum + batchQtyNum) * 100) / 100;
 
-                  {isAdmin && (
-                    <div className="flex items-center gap-2">
-                      {batchModalProduct.barcode && (
-                        <button
-                          type="button"
-                          onClick={(e) =>
-                            handlePrintBarcodeSticker(e, {
-                              ...batchModalProduct,
-                              sellingPrice: batch.sellingPrice,
-                            })
-                          }
-                          className="p-2 rounded-xl text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition-colors"
-                          title={tr('طباعة ملصق بالسعر الجديد', 'Imprimer étiquette nouveau prix', 'Print label with new price')}
-                        >
-                          <Printer className="w-4 h-4" />
-                        </button>
+                return (
+                  <div
+                    key={batch.id}
+                    className={`p-3.5 rounded-2xl border transition-all space-y-3 ${
+                      isConfirmingPromote
+                        ? 'bg-amber-50/90 dark:bg-amber-500/10 border-amber-400 dark:border-amber-500/60 shadow-sm'
+                        : isConfirmingDelete
+                        ? 'bg-red-50/90 dark:bg-red-500/10 border-red-400 dark:border-red-500/60 shadow-sm'
+                        : 'bg-blue-50/70 dark:bg-blue-500/10 border-blue-200 dark:border-blue-500/30'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-black font-mono">
+                            #{idx + 1}
+                          </span>
+                          <span className="font-black font-mono text-sm text-slate-800 dark:text-white">
+                            +{batch.remainingQty} {tr('وحدة', 'unités', 'units')}
+                          </span>
+                          <span className="text-[11px] text-slate-400">
+                            {new Date(batch.createdAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3 text-xs font-mono">
+                          <span className="text-slate-600 dark:text-slate-300">
+                            {tr('شراء:', 'Achat :', 'Cost:')} <strong>{batch.costPrice} {currency}</strong>
+                          </span>
+                          <span className="text-brand-600 dark:text-brand-400">
+                            {tr('بيع:', 'Vente :', 'Sell:')} <strong>{batch.sellingPrice} {currency}</strong>
+                          </span>
+                        </div>
+                      </div>
+
+                      {isAdmin && !isConfirmingPromote && !isConfirmingDelete && (
+                        <div className="flex items-center gap-2">
+                          {batchModalProduct.barcode && (
+                            <button
+                              type="button"
+                              onClick={(e) =>
+                                handlePrintBarcodeSticker(e, {
+                                  ...batchModalProduct,
+                                  sellingPrice: batch.sellingPrice,
+                                  discountType: null,
+                                  discountValue: 0,
+                                })
+                              }
+                              className="p-2 rounded-xl text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 transition-colors"
+                              title={tr('طباعة ملصق بالسعر الجديد', 'Imprimer étiquette nouveau prix', 'Print label with new price')}
+                            >
+                              <Printer className="w-4 h-4" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={batchActionBusy}
+                            onClick={() => setPendingBatchConfirm({ batchId: batch.id, type: 'promote' })}
+                            className="px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1 shadow-xs"
+                          >
+                            <Zap className="w-3.5 h-3.5" />
+                            {tr('تفعيل الآن', 'Activer maintenant', 'Activate Now')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={batchActionBusy}
+                            onClick={() => setPendingBatchConfirm({ batchId: batch.id, type: 'delete' })}
+                            className="p-2 rounded-xl text-red-500 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors"
+                            title={t('delete')}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
                       )}
-                      <button
-                        type="button"
-                        disabled={batchActionBusy}
-                        onClick={() => handlePromoteBatchNow(batch.id)}
-                        className="px-3 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1 shadow-xs"
-                      >
-                        <Zap className="w-3.5 h-3.5" />
-                        {tr('تفعيل الآن', 'Activer maintenant', 'Activate Now')}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={batchActionBusy}
-                        onClick={() => handleDeleteBatch(batchModalProduct.id, batch.id)}
-                        className="p-2 rounded-xl text-red-500 hover:bg-red-100 dark:hover:bg-red-500/20 transition-colors"
-                        title={t('delete')}
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
                     </div>
-                  )}
-                </div>
-              ))}
+
+                    {isAdmin && isConfirmingPromote && (
+                      <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-500/40 space-y-2.5">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+                          <div className="space-y-1 min-w-0">
+                            <p className="text-xs font-black text-amber-800 dark:text-amber-300">
+                              {tr(
+                                `هل أنت متأكد من تفعيل الدفعة #${idx + 1} الآن؟`,
+                                `Confirmer l’activation immédiate du lot #${idx + 1} ?`,
+                                `Are you sure you want to activate batch #${idx + 1} now?`
+                              )}
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                              {tr(
+                                `سيتم دمج ${activeStockNum} وحدة متبقية مع ${batchQtyNum} وحدة بالسعر الجديد فوراً (لا يمكن التراجع تلقائياً).`,
+                                `Les ${activeStockNum} u en stock seront fusionnées avec les +${batchQtyNum} u au nouveau prix immédiatement (action irréversible).`,
+                                `The ${activeStockNum} active units will merge with +${batchQtyNum} units at the new price immediately (cannot be undone).`
+                              )}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 p-2 rounded-lg bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-[11px] font-mono">
+                          <div>
+                            <span className="block text-[10px] font-sans text-slate-400">{tr('المخزون', 'Stock', 'Stock')}</span>
+                            <span className="font-black text-slate-800 dark:text-white">
+                              {activeStockNum} → {mergedStock} u
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] font-sans text-slate-400">{tr('الشراء', 'Achat', 'Cost')}</span>
+                            <span className="font-bold text-slate-700 dark:text-slate-200">
+                              {batchModalProduct.costPrice} → {batch.costPrice} {currency}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="block text-[10px] font-sans text-slate-400">{tr('البيع', 'Vente', 'Sell')}</span>
+                            <span className="font-black text-brand-600 dark:text-brand-400">
+                              {batchModalProduct.sellingPrice} → {batch.sellingPrice} {currency}
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={batchActionBusy}
+                            onClick={() => setPendingBatchConfirm(null)}
+                            className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors"
+                          >
+                            {t('cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={batchActionBusy}
+                            onClick={() => handlePromoteBatchNow(batch.id)}
+                            className="px-3.5 py-1.5 rounded-xl bg-brand-500 hover:bg-brand-600 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 shadow-xs"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            {tr(
+                              `نعم، تفعيل (${batch.sellingPrice} ${currency})`,
+                              `Oui, activer (${batch.sellingPrice} ${currency})`,
+                              `Yes, activate (${batch.sellingPrice} ${currency})`
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {isAdmin && isConfirmingDelete && (
+                      <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-red-300 dark:border-red-500/40 space-y-2.5">
+                        <div className="flex items-start gap-2">
+                          <Trash2 className="w-4 h-4 text-red-500 shrink-0 mt-0.5" />
+                          <div className="space-y-1 min-w-0">
+                            <p className="text-xs font-black text-red-700 dark:text-red-400">
+                              {tr(
+                                `حذف الدفعة المعلقة #${idx + 1} (+${batch.remainingQty} وحدة)؟`,
+                                `Supprimer le lot en attente #${idx + 1} (+${batch.remainingQty} u) ?`,
+                                `Delete queued batch #${idx + 1} (+${batch.remainingQty} units)?`
+                              )}
+                            </p>
+                            <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                              {tr(
+                                'لن تُضاف هذه الوحدات تلقائياً إلى المخزون وتبقى الأسعار الحالية دون تغيير (إجراء نهائي).',
+                                'Ces unités ne seront plus ajoutées automatiquement au stock et les prix actuels resteront inchangés (action irréversible).',
+                                'These queued units will no longer auto-add to stock and current prices stay unchanged (cannot be undone).'
+                              )}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-end gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={batchActionBusy}
+                            onClick={() => setPendingBatchConfirm(null)}
+                            className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold transition-colors"
+                          >
+                            {t('cancel')}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={batchActionBusy}
+                            onClick={() => handleDeleteBatch(batchModalProduct.id, batch.id)}
+                            className="px-3.5 py-1.5 rounded-xl bg-red-500 hover:bg-red-600 disabled:opacity-50 text-white text-xs font-black flex items-center gap-1.5 shadow-xs"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            {tr('نعم، حذف الدفعة', 'Oui, supprimer', 'Yes, delete batch')}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}

@@ -13,6 +13,7 @@ import {
   Trash2,
   CheckCircle2,
   RotateCcw,
+  Printer,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
@@ -26,6 +27,7 @@ export default function SalesView() {
   const [paymentFilter, setPaymentFilter] = useState('all'); // 'all' | 'CASH' | 'CREDIT'
   const [selectedSale, setSelectedSale] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [printingZ, setPrintingZ] = useState(false);
   const [dialogConfig, setDialogConfig] = useState({ isOpen: false });
 
   // Partial Return mode inside Sale Details modal
@@ -325,7 +327,12 @@ export default function SalesView() {
           window.dispatchEvent(new CustomEvent('sales-updated'));
         } catch (err) {
           console.error(err);
-          alert(tr('خطأ في الحذف', 'Erreur lors de la suppression', 'Delete error'));
+          setDialogConfig({
+            isOpen: true,
+            title: t('error'),
+            message: err?.message || tr('خطأ في الحذف', 'Erreur lors de la suppression', 'Delete error'),
+            type: 'DANGER',
+          });
         }
       },
     });
@@ -368,9 +375,41 @@ export default function SalesView() {
     });
   };
 
+  const handlePrintZReport = async () => {
+    if (!window.electronAPI?.getDailyZReport || printingZ) return;
+    setPrintingZ(true);
+    try {
+      const report = await window.electronAPI.getDailyZReport({
+        logAudit: true,
+        userId: user?.id || null,
+      });
+      if (report) {
+        window.dispatchEvent(
+          new CustomEvent('trigger-z-report', {
+            detail: {
+              data: {
+                id: `Z-${report.dateKey}`,
+                createdAt: report.generatedAt,
+                zReport: {
+                  ...report,
+                  printedBy: user?.username || '',
+                  showProfit: user?.role === 'ADMIN',
+                },
+              },
+            },
+          })
+        );
+      }
+    } catch (err) {
+      console.error('Z-Report print failed:', err);
+    } finally {
+      setPrintingZ(false);
+    }
+  };
+
   return (
     <div className="flex flex-col h-full bg-slate-50 dark:bg-slate-900 p-6 relative overflow-hidden">
-      <div className="flex justify-between items-center mb-6">
+      <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
         <div>
           <h1 className="text-2xl font-bold text-slate-800 dark:text-white flex items-center gap-2">
             <History className="w-6 h-6 text-brand-500" />
@@ -384,6 +423,15 @@ export default function SalesView() {
             )}
           </p>
         </div>
+        <button
+          type="button"
+          disabled={printingZ}
+          onClick={handlePrintZReport}
+          className="flex items-center gap-2 text-sm font-black text-white bg-brand-500 hover:bg-brand-600 disabled:opacity-50 px-4 py-2.5 rounded-xl transition-colors shadow-md active:scale-95"
+        >
+          <Printer className="w-4 h-4" />
+          {tr('طباعة إغلاق اليوم (Z)', 'Clôture du jour (Z)', 'Print Daily Z-Report')}
+        </button>
       </div>
 
       <div className="bg-white dark:bg-slate-800 rounded-2xl shadow-sm border border-slate-200 dark:border-slate-700 flex flex-col overflow-hidden flex-1 min-h-0">

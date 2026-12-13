@@ -38,6 +38,7 @@ import QuickSaleModal from './QuickSaleModal';
 import CartLineEditModal from './CartLineEditModal';
 import SaleDoneOverlay from './SaleDoneOverlay';
 import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
+import { hasProductRemise, getEffectiveSellingPrice, formatRemiseBadge } from '../../utils/pricing';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 import { playBeep } from '../../utils/sound';
 
@@ -121,6 +122,7 @@ export default function PosView() {
   const [pricePromptProduct, setPricePromptProduct] = useState(null);
   const [pricePromptQty, setPricePromptQty] = useState(1);
   const [quickPriceInput, setQuickPriceInput] = useState('');
+  const [quickCostInput, setQuickCostInput] = useState('');
   const [quickNameInput, setQuickNameInput] = useState('');
   const [quickImagePath, setQuickImagePath] = useState('');
   const [quickTempImage, setQuickTempImage] = useState(null);
@@ -135,7 +137,22 @@ export default function PosView() {
   const [creditModalSearch, setCreditModalSearch] = useState('');
   const [creditModalSelectedId, setCreditModalSelectedId] = useState('');
   const [creditModalError, setCreditModalError] = useState('');
-  const [printReceipt, setPrintReceipt] = useState(true);
+  const [printReceipt, setPrintReceipt] = useState(() => {
+    try {
+      const saved = localStorage.getItem('dzpos_print_receipt');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [lastCompletedReceipt, setLastCompletedReceipt] = useState(() => {
+    try {
+      const raw = sessionStorage.getItem('dzpos_last_receipt');
+      return raw ? JSON.parse(raw) : null;
+    } catch {
+      return null;
+    }
+  });
   const [scanToast, setScanToast] = useState('');
   const [lastScan, setLastScan] = useState(null); // { name, price }
   const [unknownBarcode, setUnknownBarcode] = useState('');
@@ -363,26 +380,40 @@ export default function PosView() {
 
   const pushProductToCart = useCallback((product, qtyToAdd = 1) => {
     const safeAdd = Math.max(1, Math.min(MAX_CART_QTY, Math.floor(Number(qtyToAdd) || 1)));
-    setLastScannedProductId(product.id);
-    setLastScan({ name: product.name, price: Number(product.sellingPrice || 0) });
+    const hasAutoRemise = !product.isOpenItem && !product._cartPriceOverridden && hasProductRemise(product);
+    const effectivePrice = hasAutoRemise ? getEffectiveSellingPrice(product) : Number(product.sellingPrice || 0);
+    const cartProduct = hasAutoRemise
+      ? {
+          ...product,
+          baseSellingPrice: Number(product.sellingPrice || 0),
+          sellingPrice: effectivePrice,
+        }
+      : product;
+
+    setLastScannedProductId(cartProduct.id);
+    setLastScan({ name: cartProduct.name, price: effectivePrice });
     setUnknownBarcode('');
     playBeep('ok');
     setQtyDrafts((prev) => {
-      if (!(product.id in prev)) return prev;
+      if (!(cartProduct.id in prev)) return prev;
       const next = { ...prev };
-      delete next[product.id];
+      delete next[cartProduct.id];
       return next;
     });
     setCart((prev) => {
-      const existing = prev.find((item) => item.product.id === product.id);
+      const existing = prev.find((item) => item.product.id === cartProduct.id);
       if (existing) {
         return prev.map((item) =>
-          item.product.id === product.id
-            ? { ...item, product, qty: Math.min(MAX_CART_QTY, item.qty + safeAdd) }
+          item.product.id === cartProduct.id
+            ? {
+                ...item,
+                product: existing.product._cartPriceOverridden ? existing.product : cartProduct,
+                qty: Math.min(MAX_CART_QTY, item.qty + safeAdd),
+              }
             : item
         );
       }
-      return [...prev, { product, qty: safeAdd }];
+      return [...prev, { product: cartProduct, qty: safeAdd }];
     });
   }, []);
 
@@ -413,8 +444,9 @@ export default function PosView() {
 
   const handleApplyCartLineEdit = useCallback(
     ({ product, qty }) => {
+      const overridden = { ...product, _cartPriceOverridden: true };
       setCart((prev) =>
-        prev.map((it) => (it.product.id === product.id ? { ...it, product, qty } : it))
+        prev.map((it) => (it.product.id === product.id ? { ...it, product: overridden, qty } : it))
       );
       setLastScan({ name: product.name, price: Number(product.sellingPrice || 0) });
       setSearchResults((prev) => prev.map((p) => (p.id === product.id ? { ...p, ...product } : p)));
@@ -470,6 +502,7 @@ export default function PosView() {
         setPricePromptProduct(product);
         setPricePromptQty(safeAdd);
         setQuickPriceInput('');
+        setQuickCostInput(product.costPrice > 0 ? String(product.costPrice) : '');
         setQuickNameInput(product.name || '');
         setQuickImagePath(product.imagePath || '');
         setQuickTempImage(null);
@@ -503,6 +536,7 @@ export default function PosView() {
     setQuickTempImage(null);
     setPricePromptProduct(null);
     setPricePromptQty(1);
+    setQuickCostInput('');
     focusScanBar();
   };
 
@@ -528,12 +562,17 @@ export default function PosView() {
     const price = parseFloat(quickPriceInput);
     if (!Number.isFinite(price) || price <= 0) return;
 
+    const rawCost = quickCostInput.trim();
+    const parsedCost = rawCost === '' ? null : parseFloat(rawCost);
+    const hasValidCost = parsedCost !== null && Number.isFinite(parsedCost) && parsedCost >= 0;
+
     const cleanName = quickNameInput.trim() || pricePromptProduct.name;
     try {
       let updated = {
         ...pricePromptProduct,
         name: cleanName,
         sellingPrice: price,
+        ...(hasValidCost ? { costPrice: parsedCost } : {}),
         imagePath: quickImagePath || null,
       };
       if (window.electronAPI?.updateProduct) {
@@ -541,6 +580,7 @@ export default function PosView() {
           id: pricePromptProduct.id,
           name: cleanName,
           sellingPrice: price,
+          ...(hasValidCost ? { costPrice: parsedCost } : {}),
           imagePath: quickImagePath || null,
         });
       }
@@ -550,6 +590,7 @@ export default function PosView() {
       setPricePromptProduct(null);
       setPricePromptQty(1);
       setQuickPriceInput('');
+      setQuickCostInput('');
       focusScanBar();
     } catch (err) {
       console.error('Quick price save error:', err);
@@ -803,6 +844,15 @@ export default function PosView() {
             changeAmount: result?.paymentType === 'CASH' ? changeDue : null,
           };
 
+          if (result) {
+            setLastCompletedReceipt(receiptPayload);
+            try {
+              sessionStorage.setItem('dzpos_last_receipt', JSON.stringify(receiptPayload));
+            } catch {
+              /* ignore storage quota */
+            }
+          }
+
           if (printReceipt && result) {
             window.dispatchEvent(
               new CustomEvent('trigger-print', {
@@ -994,6 +1044,27 @@ export default function PosView() {
       processBarcodeCode(code, 1);
     },
   });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('dzpos_print_receipt', String(printReceipt));
+    } catch {
+      /* ignore */
+    }
+  }, [printReceipt]);
+
+  const handleReprintLastReceipt = useCallback(() => {
+    if (!lastCompletedReceipt) return;
+    window.dispatchEvent(new CustomEvent('trigger-print', { detail: { data: lastCompletedReceipt } }));
+    showToast(
+      tr(
+        `إعادة طباعة آخر تذكرة (#${lastCompletedReceipt.id || ''})...`,
+        `Réimpression du dernier ticket (#${lastCompletedReceipt.id || ''})...`,
+        `Reprinting last receipt (#${lastCompletedReceipt.id || ''})...`
+      )
+    );
+    focusScanBar();
+  }, [lastCompletedReceipt, showToast, tr, focusScanBar]);
 
   // Focus & select active cart item's Qty input (F2 or Numpad *)
   const focusActiveQtyInput = useCallback(() => {
@@ -1330,9 +1401,21 @@ export default function PosView() {
             </h4>
             <div className="flex items-center justify-between gap-2 mt-0.5">
               {product.sellingPrice > 0 ? (
-                <span className="text-brand-600 dark:text-brand-400 font-black text-xs font-mono">
-                  {product.sellingPrice} {currency}
-                </span>
+                hasProductRemise(product) ? (
+                  <span className="flex items-center gap-1.5 font-mono">
+                    <span className="text-[10px] line-through text-slate-400">{product.sellingPrice}</span>
+                    <span className="text-amber-600 dark:text-amber-400 font-black text-xs">
+                      {getEffectiveSellingPrice(product)} {currency}
+                    </span>
+                    <span className="px-1 py-0.2 rounded bg-amber-500 text-white text-[9px] font-black">
+                      {formatRemiseBadge(product, currency)}
+                    </span>
+                  </span>
+                ) : (
+                  <span className="text-brand-600 dark:text-brand-400 font-black text-xs font-mono">
+                    {product.sellingPrice} {currency}
+                  </span>
+                )
               ) : (
                 <span className="text-amber-600 dark:text-amber-400 text-[11px] font-bold flex items-center gap-1">
                   <Tag className="w-3 h-3" />
@@ -1371,9 +1454,21 @@ export default function PosView() {
           </h4>
           <div className="flex items-center justify-between gap-1 mt-1.5">
             {product.sellingPrice > 0 ? (
-              <span className="text-brand-600 dark:text-brand-400 font-black text-sm font-mono">
-                {product.sellingPrice} <span className="text-[10px]">{currency}</span>
-              </span>
+              hasProductRemise(product) ? (
+                <div className="flex flex-wrap items-baseline gap-1 font-mono">
+                  <span className="text-[10px] line-through text-slate-400">{product.sellingPrice}</span>
+                  <span className="text-amber-600 dark:text-amber-400 font-black text-sm">
+                    {getEffectiveSellingPrice(product)} <span className="text-[10px]">{currency}</span>
+                  </span>
+                  <span className="px-1 rounded bg-amber-500 text-white text-[9px] font-black">
+                    {formatRemiseBadge(product, currency)}
+                  </span>
+                </div>
+              ) : (
+                <span className="text-brand-600 dark:text-brand-400 font-black text-sm font-mono">
+                  {product.sellingPrice} <span className="text-[10px]">{currency}</span>
+                </span>
+              )
             ) : (
               <span className="text-amber-600 dark:text-amber-400 text-[11px] font-bold flex items-center gap-1">
                 <Tag className="w-3 h-3" />
@@ -1487,6 +1582,27 @@ export default function PosView() {
               <span>{tr('أقسام / منتج حر', 'Rayons / Article libre', 'Quick / Open Item')}</span>
               <kbd className="text-[9px] font-mono px-1 rounded bg-white/80 dark:bg-slate-800 text-amber-600">F12</kbd>
             </button>
+            {lastCompletedReceipt && (
+              <button
+                type="button"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleReprintLastReceipt}
+                title={tr(
+                  `إعادة طباعة آخر تذكرة #${lastCompletedReceipt.id || ''} (${Number(lastCompletedReceipt.totalAmount || 0).toLocaleString()} ${currency})`,
+                  `Réimprimer le dernier ticket #${lastCompletedReceipt.id || ''} (${Number(lastCompletedReceipt.totalAmount || 0).toLocaleString()} ${currency})`,
+                  `Reprint last receipt #${lastCompletedReceipt.id || ''} (${Number(lastCompletedReceipt.totalAmount || 0).toLocaleString()} ${currency})`
+                )}
+                className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-blue-50 dark:hover:bg-blue-500/15 border border-slate-200 dark:border-slate-700 hover:border-blue-400 text-slate-700 dark:text-slate-200 text-xs font-bold flex items-center gap-1.5 transition-colors"
+              >
+                <Printer className="w-3.5 h-3.5 text-blue-500" />
+                <span>{tr('آخر تذكرة', 'Dernier ticket', 'Last Receipt')}</span>
+                {lastCompletedReceipt.id && (
+                  <span className="text-[10px] font-mono font-black px-1 rounded bg-white dark:bg-slate-800 text-blue-600 dark:text-blue-400">
+                    #{lastCompletedReceipt.id}
+                  </span>
+                )}
+              </button>
+            )}
             {lastScan && !unknownBarcode && !scanToast && (
               <div className="ms-auto px-3 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/20 text-xs font-bold flex items-center gap-2 max-w-[260px]">
                 <span className="text-emerald-700 dark:text-emerald-300 truncate">{lastScan.name}</span>
@@ -2035,9 +2151,21 @@ export default function PosView() {
                           +
                         </button>
                       </div>
-                      <div className="text-xs font-bold text-brand-600 dark:text-brand-400">
-                        {item.product.sellingPrice} × {item.qty} ={' '}
-                        <span className="text-sm">{roundMoney(item.product.sellingPrice * item.qty).toLocaleString()}</span> {currency}
+                      <div className="text-xs font-bold text-brand-600 dark:text-brand-400 flex flex-wrap items-center gap-1.5">
+                        {item.product.baseSellingPrice > item.product.sellingPrice && (
+                          <span className="text-[10px] line-through text-slate-400 font-mono">
+                            {item.product.baseSellingPrice}
+                          </span>
+                        )}
+                        <span>
+                          {item.product.sellingPrice} × {item.qty} ={' '}
+                          <span className="text-sm">{roundMoney(item.product.sellingPrice * item.qty).toLocaleString()}</span> {currency}
+                        </span>
+                        {item.product.baseSellingPrice > item.product.sellingPrice && hasProductRemise({ ...item.product, sellingPrice: item.product.baseSellingPrice }) && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-amber-500 text-white text-[9px] font-black font-mono">
+                            {formatRemiseBadge({ ...item.product, sellingPrice: item.product.baseSellingPrice }, currency)}
+                          </span>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -2451,6 +2579,40 @@ export default function PosView() {
                 placeholder="100"
                 className="w-full text-center text-3xl font-black bg-slate-50 dark:bg-slate-900 border-2 border-brand-500 rounded-2xl p-3.5 outline-none text-brand-600 dark:text-brand-400"
               />
+            </div>
+            <div>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                  {t('buying_price')} ({currency}) — {tr('اختياري', 'optionnel', 'optional')}
+                </label>
+                {(() => {
+                  const s = parseFloat(quickPriceInput);
+                  const c = parseFloat(quickCostInput);
+                  if (Number.isFinite(s) && s > 0 && Number.isFinite(c) && c > 0) {
+                    const diff = roundMoney(s - c);
+                    return (
+                      <span
+                        className={`text-[11px] font-mono font-black ${
+                          diff >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-500'
+                        }`}
+                      >
+                        {diff >= 0 ? '+' : ''}
+                        {diff.toLocaleString()} {currency}
+                      </span>
+                    );
+                  }
+                  return null;
+                })()}
+              </div>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                value={quickCostInput}
+                onChange={(e) => setQuickCostInput(e.target.value)}
+                placeholder={tr('اتركه فارغاً للتسريع', 'Laisser vide si inconnu', 'Leave blank to skip')}
+                className="w-full text-center text-base font-bold font-mono bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:border-brand-500 rounded-xl px-3.5 py-2 outline-none text-slate-700 dark:text-slate-200"
+              />
               <p className="text-[11px] text-slate-400 mt-1.5 text-center">
                 {tr(
                   'اضغط Enter لحفظ السعر والصورة تلقائياً للمرات القادمة.',
@@ -2750,6 +2912,16 @@ export default function PosView() {
           focusScanBar();
         }}
         onAddToCart={(prod) => addToCart(prod, 1)}
+        onCreateProduct={(code) => {
+          setShowPriceCheck(false);
+          setPosProductModal({
+            isOpen: true,
+            editingProduct: null,
+            initialBarcode: code,
+            initialName: '',
+            addAfterSave: false,
+          });
+        }}
         onEditProduct={async (prod) => {
           const fresh = window.electronAPI?.getProductById
             ? await window.electronAPI.getProductById(prod.id).catch(() => prod)

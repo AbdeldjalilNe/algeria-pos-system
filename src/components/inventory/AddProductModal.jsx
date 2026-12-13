@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
-import { ImagePlus, Trash2, CheckCircle2, RotateCcw, Pin, PlusCircle, Wand2 } from 'lucide-react';
+import { ImagePlus, Trash2, CheckCircle2, RotateCcw, Pin, PlusCircle, Wand2, Percent, X } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
-import { normalizeScannedBarcode } from '../../utils/barcode';
+import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
+import { normalizeRemise, getEffectiveSellingPrice, roundMoney } from '../../utils/pricing';
 
 export default function AddProductModal({
   isOpen,
@@ -23,12 +24,15 @@ export default function AddProductModal({
   const [tempUploadedImage, setTempUploadedImage] = useState(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isGeneratingBarcode, setIsGeneratingBarcode] = useState(false);
+  const [showRemisePanel, setShowRemisePanel] = useState(false);
 
   const [formData, setFormData] = useState({
     name: '',
     barcode: '',
     costPrice: '',
     sellingPrice: '',
+    discountType: 'PERCENT',
+    discountValue: '',
     stock: '',
     alertStock: '5',
     imagePath: '',
@@ -48,11 +52,15 @@ export default function AddProductModal({
     setMatchedExisting(null);
     setTempUploadedImage(null);
     if (editingProduct) {
+      const hasDisc = Number(editingProduct.discountValue || 0) > 0 && (editingProduct.discountType === 'PERCENT' || editingProduct.discountType === 'AMOUNT');
+      setShowRemisePanel(hasDisc);
       setFormData({
         name: editingProduct.name || '',
         barcode: editingProduct.barcode || '',
         costPrice: editingProduct.costPrice?.toString() || '',
         sellingPrice: editingProduct.sellingPrice?.toString() || '',
+        discountType: hasDisc ? editingProduct.discountType : 'PERCENT',
+        discountValue: hasDisc ? String(editingProduct.discountValue) : '',
         stock: editingProduct.stock?.toString() || '',
         alertStock: editingProduct.alertStock?.toString() || '5',
         imagePath: editingProduct.imagePath || '',
@@ -60,11 +68,14 @@ export default function AddProductModal({
       });
     } else {
       const cleanInitBarcode = normalizeScannedBarcode(initialBarcode || '');
+      setShowRemisePanel(false);
       setFormData({
         name: initialName || '',
         barcode: cleanInitBarcode,
         costPrice: '',
         sellingPrice: '',
+        discountType: 'PERCENT',
+        discountValue: '',
         stock: '',
         alertStock: '5',
         imagePath: '',
@@ -79,11 +90,15 @@ export default function AddProductModal({
   const loadExistingIntoForm = (found) => {
     setMatchedExisting(found);
     setErrorMsg('');
+    const hasDisc = Number(found.discountValue || 0) > 0 && (found.discountType === 'PERCENT' || found.discountType === 'AMOUNT');
+    setShowRemisePanel(hasDisc);
     setFormData((prev) => ({
       name: found.name || prev.name,
       barcode: found.barcode || prev.barcode,
       costPrice: found.costPrice ? found.costPrice.toString() : prev.costPrice,
       sellingPrice: found.sellingPrice > 0 ? found.sellingPrice.toString() : prev.sellingPrice,
+      discountType: hasDisc ? found.discountType : 'PERCENT',
+      discountValue: hasDisc ? String(found.discountValue) : '',
       stock: found.stock ? found.stock.toString() : prev.stock,
       alertStock: found.alertStock?.toString() || '5',
       imagePath: prev.imagePath || found.imagePath || '',
@@ -161,11 +176,14 @@ export default function AddProductModal({
   const handleResetMatch = () => {
     setMatchedExisting(null);
     setErrorMsg('');
+    setShowRemisePanel(false);
     setFormData({
       name: '',
       barcode: '',
       costPrice: '',
       sellingPrice: '',
+      discountType: 'PERCENT',
+      discountValue: '',
       stock: '',
       alertStock: '5',
       imagePath: '',
@@ -215,11 +233,14 @@ export default function AddProductModal({
     setErrorMsg('');
     setSavedNotice('');
     const normalizedBarcode = normalizeScannedBarcode(formData.barcode);
+    const cleanDiscount = normalizeRemise(formData.discountType, formData.discountValue);
     const data = {
       name: formData.name.trim(),
       barcode: normalizedBarcode || null,
       costPrice: parseFloat(formData.costPrice) || 0,
       sellingPrice: parseFloat(formData.sellingPrice) || 0,
+      discountType: cleanDiscount.discountType,
+      discountValue: cleanDiscount.discountValue,
       stock: parseFloat(formData.stock) || 0,
       alertStock: parseFloat(formData.alertStock) || 5,
       imagePath: formData.imagePath || null,
@@ -272,11 +293,14 @@ export default function AddProductModal({
               `Saved "${res?.name || data.name}" ✓ — ready for next item`
             )
           );
+          setShowRemisePanel(false);
           setFormData({
             name: '',
             barcode: '',
             costPrice: '',
             sellingPrice: '',
+            discountType: 'PERCENT',
+            discountValue: '',
             stock: '',
             alertStock: '5',
             imagePath: '',
@@ -447,7 +471,7 @@ export default function AddProductModal({
               value={formData.barcode}
               onChange={(e) => {
                 if (matchedExisting) setMatchedExisting(null);
-                handleChange(e);
+                setFormData((prev) => ({ ...prev, barcode: normalizeLiveBarcodeInput(e.target.value) }));
               }}
               onBlur={() => {
                 const cleaned = normalizeScannedBarcode(formData.barcode);
@@ -502,9 +526,9 @@ export default function AddProductModal({
           />
         </div>
 
-        <div className="grid grid-cols-2 gap-4">
+        <div className="grid grid-cols-2 gap-4 items-start">
           <div>
-            <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider">
+            <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider whitespace-nowrap">
               {t('buying_price')} ({currency})
             </label>
             <input
@@ -513,29 +537,13 @@ export default function AddProductModal({
               name="costPrice"
               value={formData.costPrice}
               onChange={handleChange}
-              className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 font-bold"
+              className="w-full h-[52px] bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 outline-none focus:border-brand-500 font-bold text-base"
             />
           </div>
           <div>
-            <div className="flex items-center justify-between mb-1.5">
-              <label className="block text-xs font-bold text-slate-500 uppercase tracking-wider">
-                {t('selling_price')} ({currency}) *
-              </label>
-              {parseFloat(formData.costPrice) > 0 && (
-                <div className="flex items-center gap-1">
-                  {[15, 20, 25, 30].map((pct) => (
-                    <button
-                      key={pct}
-                      type="button"
-                      onClick={() => applyMarginPreset(pct)}
-                      className="px-1.5 py-0.5 rounded-md bg-brand-50 dark:bg-brand-500/15 hover:bg-brand-500 hover:text-white text-brand-700 dark:text-brand-300 text-[10px] font-black transition-colors"
-                    >
-                      +{pct}%
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <label className="block text-xs font-bold text-slate-500 mb-1.5 uppercase tracking-wider whitespace-nowrap">
+              {t('selling_price')} ({currency}) *
+            </label>
             <input
               ref={sellingPriceRef}
               type="number"
@@ -545,10 +553,160 @@ export default function AddProductModal({
               required
               value={formData.sellingPrice}
               onChange={handleChange}
-              className="w-full bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 py-3 outline-none focus:border-brand-500 font-bold text-brand-600 text-xl"
+              className="w-full h-[52px] bg-slate-50/50 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 rounded-2xl px-4 outline-none focus:border-brand-500 font-bold text-brand-600 text-xl"
             />
+            {parseFloat(formData.costPrice) > 0 && (
+              <div className="flex flex-wrap items-center gap-1 mt-1.5">
+                <span className="text-[10px] font-bold text-slate-400 me-0.5">
+                  {tr('هامش:', 'Marge :', 'Margin:')}
+                </span>
+                {[15, 20, 25, 30].map((pct) => (
+                  <button
+                    key={pct}
+                    type="button"
+                    onClick={() => applyMarginPreset(pct)}
+                    className="px-2 py-0.5 rounded-lg bg-brand-50 dark:bg-brand-500/15 hover:bg-brand-500 hover:text-white text-brand-700 dark:text-brand-300 text-[10px] font-black transition-colors border border-brand-200/70 dark:border-brand-500/30"
+                  >
+                    +{pct}%
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
+
+        {/* Product-Level Persistent Remise / Promo Section */}
+        {(() => {
+          const baseSell = Math.max(0, parseFloat(formData.sellingPrice) || 0);
+          const baseCost = Math.max(0, parseFloat(formData.costPrice) || 0);
+          const discValNum = Math.max(0, parseFloat(formData.discountValue) || 0);
+          const hasActiveRemise = discValNum > 0;
+          const previewPrice = getEffectiveSellingPrice({
+            sellingPrice: baseSell,
+            discountType: formData.discountType,
+            discountValue: discValNum,
+          });
+          const savedDiff = roundMoney(Math.max(0, baseSell - previewPrice));
+          const belowCost = baseCost > 0 && baseSell > 0 && hasActiveRemise && previewPrice <= baseCost;
+
+          return (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowRemisePanel((v) => !v)}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 border transition-all active:scale-[0.98] ${
+                    hasActiveRemise
+                      ? 'bg-amber-500 text-white border-amber-500 shadow-sm'
+                      : showRemisePanel
+                      ? 'bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-500/40'
+                      : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-600 text-slate-700 dark:text-slate-200 hover:border-amber-400 hover:text-amber-700'
+                  }`}
+                >
+                  <Percent className="w-3.5 h-3.5" />
+                  <span>{tr('تخفيض / برومو', 'Remise', 'Discount')}</span>
+                  {hasActiveRemise && (
+                    <span className="ms-1 px-1.5 py-0.5 rounded-md bg-white/25 font-mono text-[11px]">
+                      {formData.discountType === 'PERCENT' ? `-${discValNum}%` : `-${discValNum} ${currency}`}
+                    </span>
+                  )}
+                </button>
+
+                {hasActiveRemise && baseSell > 0 && (
+                  <div className="flex items-center gap-2 text-xs font-mono">
+                    <span className="line-through text-slate-400">{baseSell} {currency}</span>
+                    <span className="font-black text-amber-600 dark:text-amber-400 text-sm">
+                      → {previewPrice} {currency}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFormData((prev) => ({ ...prev, discountValue: '' }));
+                        setShowRemisePanel(false);
+                      }}
+                      title={tr('إلغاء التخفيض', 'Retirer la remise', 'Clear discount')}
+                      className="p-1 rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-500/15"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {showRemisePanel && (
+                <div className="p-3 rounded-2xl bg-amber-50/70 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-0.5 text-xs font-black shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setFormData((prev) => ({ ...prev, discountType: 'PERCENT' }))}
+                        className={`px-2.5 py-1 rounded-lg transition-colors ${
+                          formData.discountType === 'PERCENT' ? 'bg-amber-500 text-white' : 'text-slate-500'
+                        }`}
+                      >
+                        %
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFormData((prev) => ({ ...prev, discountType: 'AMOUNT' }))}
+                        className={`px-2.5 py-1 rounded-lg transition-colors ${
+                          formData.discountType === 'AMOUNT' ? 'bg-amber-500 text-white' : 'text-slate-500'
+                        }`}
+                      >
+                        {currency}
+                      </button>
+                    </div>
+
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      max={formData.discountType === 'PERCENT' ? '100' : undefined}
+                      value={formData.discountValue}
+                      onChange={(e) => setFormData((prev) => ({ ...prev, discountValue: e.target.value }))}
+                      placeholder={formData.discountType === 'PERCENT' ? '10, 20...' : '20, 50...'}
+                      className="w-28 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-500/40 focus:border-amber-500 rounded-xl px-3 py-1.5 text-sm font-mono font-black outline-none"
+                    />
+
+                    <div className="flex flex-wrap items-center gap-1">
+                      {(formData.discountType === 'PERCENT' ? [5, 10, 15, 20, 30] : [10, 20, 50, 100]).map((val) => (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => setFormData((prev) => ({ ...prev, discountValue: String(val) }))}
+                          className={`px-2 py-1 rounded-lg text-[10px] font-black border transition-colors ${
+                            Number(formData.discountValue) === val
+                              ? 'bg-amber-500 text-white border-amber-500'
+                              : 'bg-white dark:bg-slate-800 border-amber-200 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100'
+                          }`}
+                        >
+                          -{val}{formData.discountType === 'PERCENT' ? '%' : ` ${currency}`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {hasActiveRemise && baseSell > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold pt-0.5">
+                      <span className="text-amber-800 dark:text-amber-300">
+                        {tr(
+                          `سعر البيع بعد التخفيض: ${previewPrice} ${currency} (تخفيض ${savedDiff} ${currency}) — يطبق تلقائياً على جميع الوحدات في الكاسة.`,
+                          `Prix promo appliqué en caisse : ${previewPrice} ${currency} (-${savedDiff} ${currency}) sur tout le stock de cet article.`,
+                          `POS promo price: ${previewPrice} ${currency} (-${savedDiff} ${currency}) applied automatically across all units.`
+                        )}
+                      </span>
+                      {belowCost && (
+                        <span className="px-2 py-0.5 rounded-lg bg-red-600 text-white font-black text-[10px]">
+                          {tr('⚠ أقل من سعر الشراء!', '⚠ Sous prix d’achat !', '⚠ Below buying cost!')}
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         <div className="grid grid-cols-2 gap-4">
           <div>

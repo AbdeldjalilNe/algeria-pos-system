@@ -3,7 +3,29 @@
  * Inspired by supermarket till ergonomics: cashier hears instant scan confirmation
  * or error buzz without looking away from the groceries.
  */
+const SOUND_MUTE_KEY = 'dzpos_sound_muted';
 let sharedCtx = null;
+
+export function isSoundMuted() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(SOUND_MUTE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function setSoundMuted(muted) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SOUND_MUTE_KEY, muted ? '1' : '0');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('dzpos-sound-changed', { detail: { muted: !!muted } }));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 function getAudioContext() {
   if (typeof window === 'undefined') return null;
@@ -19,6 +41,7 @@ function getAudioContext() {
 }
 
 export function playBeep(kind = 'ok') {
+  if (isSoundMuted()) return;
   try {
     const ctx = getAudioContext();
     if (!ctx) return;

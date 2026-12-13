@@ -43,6 +43,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   partialReturnSale: (data) => ipcRenderer.invoke('partial-return-sale', data),
   deleteSale: (data) => ipcRenderer.invoke('delete-sale', data),
   getDailyStats: () => ipcRenderer.invoke('get-daily-stats'),
+  getDailyZReport: (opts) => ipcRenderer.invoke('get-daily-z-report', opts),
   getWeeklyStats: () => ipcRenderer.invoke('get-weekly-stats'),
   getExtendedReports: () => ipcRenderer.invoke('get-extended-reports'),
 

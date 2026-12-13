@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, nativeImage, protocol } = require("electron");
+const { app, BrowserWindow, Menu, ipcMain, dialog, nativeImage, protocol } = require("electron");
 const path = require("node:path");
 const fs = require("node:fs");
 const crypto = require("node:crypto");
@@ -84,27 +84,14 @@ const imagesDir = isDev
 fs.mkdirSync(path.dirname(dbPath), { recursive: true });
 fs.mkdirSync(imagesDir, { recursive: true });
 
-const v12ResetMarker = path.join(app.getPath("userData"), ".db_v1.2.0_reset");
+// Never overwrite an existing client database on updates; only seed on a brand-new install.
+// runMigrations() safely creates any new tables/columns (FIFO batches, Zakat, etc.) in place.
 const bundledDbPath = path.join(process.resourcesPath, "dev.db");
-if (!isDev && fs.existsSync(bundledDbPath)) {
-    const needsV12Reset = !fs.existsSync(v12ResetMarker);
-    if (!fs.existsSync(dbPath) || needsV12Reset) {
-        try {
-            if (fs.existsSync(dbPath)) {
-                const safetyPath = path.join(app.getPath("userData"), "dev_pre_v1.2_backup.db");
-                if (!fs.existsSync(safetyPath)) {
-                    fs.copyFileSync(dbPath, safetyPath);
-                }
-            }
-            for (const suffix of ["", "-wal", "-shm"]) {
-                const target = dbPath + suffix;
-                if (fs.existsSync(target)) fs.unlinkSync(target);
-            }
-            fs.copyFileSync(bundledDbPath, dbPath);
-            fs.writeFileSync(v12ResetMarker, new Date().toISOString(), "utf8");
-        } catch (resetErr) {
-            console.error("v1.2.0 DB reset error:", resetErr);
-        }
+if (!isDev && !fs.existsSync(dbPath) && fs.existsSync(bundledDbPath)) {
+    try {
+        fs.copyFileSync(bundledDbPath, dbPath);
+    } catch (seedErr) {
+        console.error("Initial DB copy error:", seedErr);
     }
 }
 
@@ -205,6 +192,12 @@ async function runMigrations() {
         }
         if (!prodCols.includes('isPinned')) {
             await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0`);
+        }
+        if (!prodCols.includes('discountType')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN discountType TEXT`);
+        }
+        if (!prodCols.includes('discountValue')) {
+            await prisma.$executeRawUnsafe(`ALTER TABLE Product ADD COLUMN discountValue REAL NOT NULL DEFAULT 0`);
         }
 
         const purchaseInfo = await prisma.$queryRawUnsafe(`PRAGMA table_info(Purchase)`);
@@ -322,6 +315,7 @@ async function runMigrations() {
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_description_idx ON Product(description)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_sellingPrice_idx ON Product(sellingPrice)`);
         await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_isPinned_idx ON Product(isPinned)`);
+        await prisma.$executeRawUnsafe(`CREATE INDEX IF NOT EXISTS Product_discountValue_idx ON Product(discountValue)`);
 
         // Standalone Offline MARW Algeria Zakat Tables (zakat_settings & zakat_snapshots)
         await prisma.$executeRawUnsafe(`
@@ -447,10 +441,14 @@ ipcMain.handle('update-store-settings', async (event, data) => {
 
 function createWindow() {
   const iconData = getAppIcon();
+  // Remove default Electron menu so F11 (Price Check), F5 (Cash Received) & F12 (Quick Sale)
+  // are never stolen by Electron's native Fullscreen / Reload / DevTools accelerators.
+  Menu.setApplicationMenu(null);
   const win = new BrowserWindow({
-    width: 1200,
-    height: 800,
+    width: 1280,
+    height: 820,
     icon: iconData,
+    autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -458,9 +456,30 @@ function createWindow() {
     }
   });
 
+  win.setMenuBarVisibility(false);
+
+  // Keep DevTools & Reload handy ONLY in dev mode while Menu is null
+  if (isDev) {
+    win.webContents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown") return;
+      if (input.control || input.meta) {
+        const k = (input.key || "").toLowerCase();
+        if (input.shift && k === "i") {
+          event.preventDefault();
+          win.webContents.toggleDevTools();
+        } else if (k === "r") {
+          event.preventDefault();
+          win.webContents.reload();
+        }
+      }
+    });
+  }
+
   if (iconData) {
       win.setIcon(iconData);
   }
+
+  win.maximize();
 
   if (isDev) {
     win.loadURL("http://localhost:5173");
@@ -785,6 +804,8 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         conditions.push({ stock: { gt: 0 } });
     } else if (filter === 'pinned') {
         conditions.push({ isPinned: true });
+    } else if (filter === 'discounted') {
+        conditions.push({ sellingPrice: { gt: 0 } }, { discountValue: { gt: 0 } });
     }
 
     if (rawSearch) {
@@ -811,17 +832,18 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         );
         const total = Number(countRows[0]?.cnt || 0);
         const items = await prisma.$queryRawUnsafe(
-            `SELECT id, barcode, name, description, imagePath, costPrice, sellingPrice, stock, alertStock, isPinned, categoryId
+            `SELECT id, barcode, name, description, imagePath, costPrice, sellingPrice, discountType, discountValue, stock, alertStock, isPinned, categoryId
              FROM Product
              WHERE sellingPrice > 0 AND stock <= alertStock ${searchSql}
              ORDER BY stock ASC, name ASC
              LIMIT ? OFFSET ?`,
             ...args, pageSize, (page - 1) * pageSize
         );
-        const [totalCatalog, pricedCount, pinnedCount] = await Promise.all([
+        const [totalCatalog, pricedCount, pinnedCount, discountedCount] = await Promise.all([
             prisma.product.count(),
             prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
-            prisma.product.count({ where: { isPinned: true } })
+            prisma.product.count({ where: { isPinned: true } }),
+            prisma.product.count({ where: { sellingPrice: { gt: 0 }, discountValue: { gt: 0 } } })
         ]);
         const lowIds = items.map((i) => i.id);
         const lowBatches = lowIds.length > 0
@@ -845,6 +867,7 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
             totalCatalog,
             pricedCount,
             pinnedCount,
+            discountedCount,
             page,
             pageSize,
             totalPages: Math.max(1, Math.ceil(total / pageSize))
@@ -852,7 +875,7 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
     }
 
     const where = conditions.length > 0 ? { AND: conditions } : {};
-    const [items, total, totalCatalog, pricedCount, pinnedCount] = await Promise.all([
+    const [items, total, totalCatalog, pricedCount, pinnedCount, discountedCount] = await Promise.all([
         prisma.product.findMany({
             where,
             include: {
@@ -870,7 +893,8 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         prisma.product.count({ where }),
         prisma.product.count(),
         prisma.product.count({ where: { sellingPrice: { gt: 0 } } }),
-        prisma.product.count({ where: { isPinned: true } })
+        prisma.product.count({ where: { isPinned: true } }),
+        prisma.product.count({ where: { sellingPrice: { gt: 0 }, discountValue: { gt: 0 } } })
     ]);
 
     // If user typed an exact barcode, ensure it appears first
@@ -891,6 +915,7 @@ ipcMain.handle("get-products-paginated", async (event, params = {}) => {
         totalCatalog,
         pricedCount,
         pinnedCount,
+        discountedCount,
         page,
         pageSize,
         totalPages: Math.max(1, Math.ceil(total / pageSize))
@@ -934,6 +959,8 @@ ipcMain.handle("promote-stock-batch", async (event, { batchId, userId }) => {
                 stock: mergedStock,
                 costPrice: batch.costPrice,
                 sellingPrice: batch.sellingPrice,
+                discountType: null,
+                discountValue: 0,
             },
             include: { batches: { orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] } },
         });
@@ -1023,12 +1050,32 @@ ipcMain.handle("get-low-stock-alerts", async () => {
 
 ipcMain.handle("get-categories", async () => await prisma.category.findMany());
 
+function sanitizeProductDiscount(discountType, discountValue) {
+    const val = Number(discountValue);
+    if (!Number.isFinite(val) || val <= 0) {
+        return { discountType: null, discountValue: 0 };
+    }
+    const type = discountType === 'PERCENT' || discountType === 'AMOUNT' ? discountType : null;
+    if (!type) return { discountType: null, discountValue: 0 };
+    const safeVal = type === 'PERCENT' ? Math.min(100, roundMoney(val)) : roundMoney(val);
+    return safeVal > 0 ? { discountType: type, discountValue: safeVal } : { discountType: null, discountValue: 0 };
+}
+
+function getEffectiveSellingPrice(prod) {
+    const base = Math.max(0, roundMoney(Number(prod?.sellingPrice || 0)));
+    const { discountType, discountValue } = sanitizeProductDiscount(prod?.discountType, prod?.discountValue);
+    if (base <= 0 || !discountType || discountValue <= 0) return base;
+    const net = discountType === 'PERCENT' ? base * (1 - discountValue / 100) : base - discountValue;
+    return Math.max(0, roundMoney(net));
+}
+
 // Duplicate-safe product creation: if barcode already exists in the 42k catalog,
 // either updates cleanly when updateIfExists=true or returns structured { duplicate: true, existing }.
 ipcMain.handle("create-product", async (event, rawData) => {
     const { updateIfExists, ...data } = rawData || {};
     const cleanBarcode = data.barcode ? (normalizeScannedBarcode(data.barcode, 1) || null) : null;
-    const payload = { ...data, barcode: cleanBarcode };
+    const cleanDiscount = sanitizeProductDiscount(data.discountType, data.discountValue);
+    const payload = { ...data, barcode: cleanBarcode, ...cleanDiscount };
 
     if (cleanBarcode) {
         const existing = await prisma.product.findFirst({
@@ -1045,6 +1092,8 @@ ipcMain.handle("create-product", async (event, rawData) => {
                         name: payload.name || existing.name,
                         costPrice: payload.costPrice ?? existing.costPrice,
                         sellingPrice: payload.sellingPrice ?? existing.sellingPrice,
+                        discountType: cleanDiscount.discountType,
+                        discountValue: cleanDiscount.discountValue,
                         stock: payload.stock ?? existing.stock,
                         alertStock: payload.alertStock ?? existing.alertStock,
                         ...(payload.imagePath !== undefined ? { imagePath: payload.imagePath } : {}),
@@ -1064,6 +1113,14 @@ ipcMain.handle("update-product", async (event, { id, ...data }) => {
     if (!existing) throw new Error("Product not found");
 
     const payload = { ...data };
+    if (payload.discountType !== undefined || payload.discountValue !== undefined) {
+        const cleanDiscount = sanitizeProductDiscount(
+            payload.discountType !== undefined ? payload.discountType : existing.discountType,
+            payload.discountValue !== undefined ? payload.discountValue : existing.discountValue
+        );
+        payload.discountType = cleanDiscount.discountType;
+        payload.discountValue = cleanDiscount.discountValue;
+    }
     if (payload.barcode !== undefined) {
         payload.barcode = payload.barcode ? (normalizeScannedBarcode(payload.barcode, 1) || null) : null;
         if (payload.barcode && payload.barcode !== existing.barcode) {
@@ -1581,7 +1638,7 @@ ipcMain.handle("create-sale", async (event, data) => {
                     ? Number(item.unitPrice)
                     : item?.product?.sellingPrice !== undefined && Number.isFinite(Number(item.product.sellingPrice))
                         ? Number(item.product.sellingPrice)
-                        : Number(dbProd.sellingPrice || 0);
+                        : getEffectiveSellingPrice(dbProd);
             const unitPrice = Math.max(0, roundMoney(rawUnitPrice));
             const unitCost = roundMoney(Number(dbProd.costPrice || 0));
             const subtotal = roundMoney(qty * unitPrice);
@@ -1691,6 +1748,8 @@ ipcMain.handle("create-sale", async (event, data) => {
                                 stock: promoted.stock,
                                 costPrice: promoted.costPrice,
                                 sellingPrice: promoted.sellingPrice,
+                                discountType: null,
+                                discountValue: 0,
                             },
                         });
                         promotedBatches.push({
@@ -2325,6 +2384,112 @@ ipcMain.handle("get-daily-stats", async () => {
     return { totalRevenue, totalProfit, totalUnpaidCredit, todayCreditSales };
 });
 
+// END-OF-DAY THERMAL Z-REPORT ("Clôture de Caisse") — Exact cash drawer accounting for today
+ipcMain.handle("get-daily-z-report", async (event, opts = {}) => {
+    const now = new Date();
+    const start = new Date(now); start.setHours(0, 0, 0, 0);
+    const end = new Date(now); end.setHours(23, 59, 59, 999);
+
+    const [sales, todayPayments, todayPurchases, todayExpenses] = await Promise.all([
+        prisma.sale.findMany({
+            where: { createdAt: { gte: start, lte: end } },
+            include: { items: { include: { product: true } } },
+        }),
+        prisma.creditDebt.findMany({
+            where: { type: "PAYMENT", createdAt: { gte: start, lte: end } },
+        }),
+        prisma.purchase.findMany({
+            where: { createdAt: { gte: start, lte: end }, paidAmount: { gt: 0 } },
+        }),
+        prisma.expense.findMany({
+            where: { date: { gte: start, lte: end } },
+        }),
+    ]);
+
+    const todaySaleIds = new Set(sales.map((s) => s.id));
+    let totalSalesGross = 0;
+    let cashFromSales = 0;
+    let creditSalesUnpaid = 0;
+    let dailyProfit = 0;
+    let cashTicketsCount = 0;
+    let creditTicketsCount = 0;
+    let itemsSoldCount = 0;
+
+    for (const s of sales) {
+        const saleTotal = roundMoney(Number(s.totalAmount || 0));
+        totalSalesGross = roundMoney(totalSalesGross + saleTotal);
+        dailyProfit = roundMoney(dailyProfit + calcSaleProfit(s));
+
+        if (s.paymentType === "CREDIT") {
+            creditTicketsCount++;
+            const upfront = Math.max(0, roundMoney(Number(s.paidAmount || 0)));
+            cashFromSales = roundMoney(cashFromSales + upfront);
+            creditSalesUnpaid = roundMoney(creditSalesUnpaid + Math.max(0, roundMoney(saleTotal - upfront)));
+        } else {
+            cashTicketsCount++;
+            cashFromSales = roundMoney(cashFromSales + roundMoney(Number(s.paidAmount ?? saleTotal)));
+        }
+
+        for (const it of s.items || []) {
+            itemsSoldCount = roundMoney(itemsSoldCount + Number(it.quantity || 0));
+        }
+    }
+
+    // Genuine cash collected from customer credit payments today:
+    // - Exclude partial-return debt offsets ("Retour Facture #...") which involve zero cash in
+    // - Exclude same-day Credit->Cash flip settlements ("Règlement Facture #ID") already counted in cashFromSales
+    let creditPaymentsCollected = 0;
+    let creditPaymentsCount = 0;
+    for (const pay of todayPayments) {
+        const note = String(pay.note || "");
+        if (/^Retour Facture #\d+/i.test(note)) continue;
+        const regMatch = /^Règlement Facture #(\d+)/i.exec(note);
+        if (regMatch && todaySaleIds.has(parseInt(regMatch[1], 10))) continue;
+        creditPaymentsCollected = roundMoney(creditPaymentsCollected + Math.max(0, Number(pay.amount || 0)));
+        creditPaymentsCount++;
+    }
+
+    const supplierCashOut = roundMoney(
+        todayPurchases.reduce((sum, p) => sum + Math.max(0, Number(p.paidAmount || 0)), 0)
+    );
+    const expensesCashOut = roundMoney(
+        todayExpenses.reduce((sum, e) => sum + Math.max(0, Number(e.amount || 0)), 0)
+    );
+    const totalCashIn = roundMoney(cashFromSales + creditPaymentsCollected);
+    const totalCashOut = roundMoney(supplierCashOut + expensesCashOut);
+    const expectedNetDrawer = roundMoney(totalCashIn - totalCashOut);
+
+    if (opts?.logAudit) {
+        await prisma.auditLog.create({
+            data: {
+                action: "PRINT_Z_REPORT",
+                details: `Clôture du jour ${formatLocalDateKey(now)} | Tickets: ${sales.length} | Espèces: ${cashFromSales} DA | Vers. clients: ${creditPaymentsCollected} DA | Net caisse: ${expectedNetDrawer} DA`,
+                userId: opts?.userId ? parseInt(opts.userId, 10) : null,
+            },
+        }).catch(() => {});
+    }
+
+    return {
+        dateKey: formatLocalDateKey(now),
+        generatedAt: now.toISOString(),
+        ticketsCount: sales.length,
+        cashTicketsCount,
+        creditTicketsCount,
+        itemsSoldCount,
+        totalSalesGross,
+        cashFromSales,
+        creditSalesUnpaid,
+        creditPaymentsCollected,
+        creditPaymentsCount,
+        supplierCashOut,
+        expensesCashOut,
+        totalCashIn,
+        totalCashOut,
+        expectedNetDrawer,
+        dailyProfit,
+    };
+});
+
 ipcMain.handle("get-weekly-stats", async () => {
     const days = [];
     for (let i = 6; i >= 0; i--) {
@@ -2409,6 +2574,8 @@ ipcMain.handle("get-suppliers", async () => {
                                     imagePath: true,
                                     costPrice: true,
                                     sellingPrice: true,
+                                    discountType: true,
+                                    discountValue: true,
                                     stock: true,
                                     alertStock: true,
                                     isPinned: true,
@@ -2489,6 +2656,8 @@ function normalizeFacturePayload(payload) {
             invoiceLinePrice,
             lineTotal,
             newSellingPrice,
+            hasDiscountPayload: row?.discountType !== undefined || row?.discountValue !== undefined,
+            ...sanitizeProductDiscount(row?.discountType, row?.discountValue),
             priceVariance,
             applyPriceUpdate: Boolean(row?.applyPriceUpdate),
             priceStrategy: row?.priceStrategy === 'IMMEDIATE' ? 'IMMEDIATE' : 'FIFO',
@@ -2575,6 +2744,10 @@ async function applyFactureLinesInTx(tx, purchaseId, normalizedItems, updateStoc
                         if (sellChanged && (item.applyPriceUpdate || curSell === 0)) {
                             updateData.sellingPrice = nextSell;
                         }
+                        if (item.hasDiscountPayload) {
+                            updateData.discountType = item.discountType;
+                            updateData.discountValue = item.discountValue;
+                        }
                         await tx.product.update({ where: { id: existingProd.id }, data: updateData });
                         stockAction = 'DIRECT_RESTOCK';
                         stockAdded = item.totalUnits;
@@ -2585,22 +2758,32 @@ async function applyFactureLinesInTx(tx, purchaseId, normalizedItems, updateStoc
                         }
                     } else if (!priceChanged || !item.applyPriceUpdate) {
                         // CASE 2: Old stock > 0 & prices unchanged -> Add quantity directly (e.g. 50 + 20 = 70)
+                        const case2Data = { stock: roundMoney(curStock + item.totalUnits) };
+                        if (item.hasDiscountPayload) {
+                            case2Data.discountType = item.discountType;
+                            case2Data.discountValue = item.discountValue;
+                        }
                         await tx.product.update({
                             where: { id: existingProd.id },
-                            data: { stock: roundMoney(curStock + item.totalUnits) },
+                            data: case2Data,
                         });
                         stockAction = 'DIRECT_ADD';
                         stockAdded = item.totalUnits;
                         directStockCount++;
                     } else if (item.priceStrategy === 'IMMEDIATE') {
                         // CASE 3 Override: Owner explicitly chose immediate reprice
+                        const immData = {
+                            stock: roundMoney(curStock + item.totalUnits),
+                            costPrice: nextCost,
+                            sellingPrice: nextSell,
+                        };
+                        if (item.hasDiscountPayload) {
+                            immData.discountType = item.discountType;
+                            immData.discountValue = item.discountValue;
+                        }
                         await tx.product.update({
                             where: { id: existingProd.id },
-                            data: {
-                                stock: roundMoney(curStock + item.totalUnits),
-                                costPrice: nextCost,
-                                sellingPrice: nextSell,
-                            },
+                            data: immData,
                         });
                         stockAction = 'IMMEDIATE_REPRICE';
                         stockAdded = item.totalUnits;
@@ -2620,20 +2803,35 @@ async function applyFactureLinesInTx(tx, purchaseId, normalizedItems, updateStoc
                                 sellingPrice: nextSell,
                             },
                         });
+                        if (item.hasDiscountPayload) {
+                            await tx.product.update({
+                                where: { id: existingProd.id },
+                                data: {
+                                    discountType: item.discountType,
+                                    discountValue: item.discountValue,
+                                },
+                            });
+                        }
                         stockAction = 'FIFO_BATCH';
                         stockAdded = 0;
                         queuedBatchCount++;
                         applied = true;
                     }
-                } else if (item.applyPriceUpdate && priceChanged) {
-                    // updateStock unchecked: price-only update
+                } else if ((item.applyPriceUpdate && priceChanged) || item.hasDiscountPayload) {
+                    // updateStock unchecked: price/remise-only update
                     const priceOnlyData = {};
-                    if (costChanged) priceOnlyData.costPrice = nextCost;
-                    if (sellChanged) priceOnlyData.sellingPrice = nextSell;
+                    if (item.applyPriceUpdate && costChanged) priceOnlyData.costPrice = nextCost;
+                    if (item.applyPriceUpdate && sellChanged) priceOnlyData.sellingPrice = nextSell;
+                    if (item.hasDiscountPayload) {
+                        priceOnlyData.discountType = item.discountType;
+                        priceOnlyData.discountValue = item.discountValue;
+                    }
                     await tx.product.update({ where: { id: existingProd.id }, data: priceOnlyData });
                     stockAction = 'PRICE_ONLY';
-                    updatedPriceCount++;
-                    applied = true;
+                    if (priceOnlyData.costPrice !== undefined || priceOnlyData.sellingPrice !== undefined) {
+                        updatedPriceCount++;
+                        applied = true;
+                    }
                 }
             }
         }

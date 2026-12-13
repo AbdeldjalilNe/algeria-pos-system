@@ -12,7 +12,6 @@ import {
   Layers,
   Zap,
   Barcode,
-  Box,
   FileText,
   TrendingUp,
   TrendingDown,
@@ -20,6 +19,7 @@ import {
   Pencil,
   X,
   Printer,
+  Percent,
 } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import ConfirmDialog from '../ui/ConfirmDialog';
@@ -29,6 +29,7 @@ import AddProductModal from '../inventory/AddProductModal';
 import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { useBarcodeScanner } from '../../hooks/useBarcodeScanner';
 import { playBeep } from '../../utils/sound';
+import { normalizeRemise, hasProductRemise, getEffectiveSellingPrice, formatRemiseBadge } from '../../utils/pricing';
 
 function roundMoney(val) {
   const n = Number(val);
@@ -174,6 +175,7 @@ export default function SuppliersView() {
       const stockCost = roundMoney(Number(product.costPrice) || 0);
       const stockSell = roundMoney(Number(product.sellingPrice) || 0);
       const currentStock = Number(product.stock) || 0;
+      const hasDisc = hasProductRemise(product);
       return [
         ...prev,
         {
@@ -184,14 +186,15 @@ export default function SuppliersView() {
           imagePath: product.imagePath || '',
           alertStock: product.alertStock ?? 5,
           isPinned: Boolean(product.isPinned),
-          mode: 'UNIT', // 'UNIT' | 'PACK'
           quantity: 1,
-          unitsPerPack: 6,
           currentStock,
           previousCostPrice: stockCost,
           originalSellingPrice: stockSell,
           invoiceLinePrice: stockCost,
           newSellingPrice: stockSell,
+          discountType: hasDisc ? product.discountType : 'PERCENT',
+          discountValue: hasDisc ? String(product.discountValue) : '',
+          showRemise: false,
           applyPriceUpdate: false,
           userToggledApply: false,
           priceStrategy: 'FIFO', // 'FIFO' | 'IMMEDIATE'
@@ -298,6 +301,14 @@ export default function SuppliersView() {
           item.product && Number.isFinite(Number(item.product.stock))
             ? Math.max(0, roundMoney(Number(item.product.stock) - Number(item.stockAdded || 0)))
             : 0;
+        const unitQty =
+          item.mode === 'PACK'
+            ? roundMoney(Number(item.totalUnits) || (Number(item.quantity) || 1) * (Number(item.unitsPerPack) || 1))
+            : Number(item.quantity) || 1;
+        const unitCost =
+          item.mode === 'PACK'
+            ? roundMoney(Number(item.invoiceUnitCost) || 0)
+            : roundMoney(Number(item.invoiceLinePrice) || 0);
         return {
           rowKey: `edit_${item.id || idx}_${Date.now()}`,
           productId: item.productId || null,
@@ -306,17 +317,18 @@ export default function SuppliersView() {
           imagePath: item.product?.imagePath || '',
           alertStock: item.product?.alertStock ?? 5,
           isPinned: Boolean(item.product?.isPinned),
-          mode: item.mode === 'PACK' ? 'PACK' : 'UNIT',
-          quantity: Number(item.quantity) || 1,
-          unitsPerPack: Math.max(1, Number(item.unitsPerPack) || (item.mode === 'PACK' ? 6 : 1)),
+          quantity: unitQty,
           currentStock,
           previousCostPrice: liveCost,
           originalSellingPrice: liveSell,
-          invoiceLinePrice: roundMoney(Number(item.invoiceLinePrice) || 0),
+          invoiceLinePrice: unitCost,
           newSellingPrice:
             item.newSellingPrice !== null && item.newSellingPrice !== undefined
               ? roundMoney(Number(item.newSellingPrice))
               : liveSell,
+          discountType: hasProductRemise(item.product) ? item.product.discountType : 'PERCENT',
+          discountValue: hasProductRemise(item.product) ? String(item.product.discountValue) : '',
+          showRemise: false,
           applyPriceUpdate: Boolean(item.pricesApplied),
           userToggledApply: false,
           priceStrategy: item.stockAction === 'IMMEDIATE_REPRICE' ? 'IMMEDIATE' : 'FIFO',
@@ -380,9 +392,7 @@ export default function SuppliersView() {
         if (row.rowKey !== rowKey) return row;
         const next = { ...row, ...patch };
         const qty = Math.max(0, Number(next.quantity) || 0);
-        const packSize = next.mode === 'PACK' ? Math.max(1, Number(next.unitsPerPack) || 1) : 1;
-        const linePrice = Math.max(0, Number(next.invoiceLinePrice) || 0);
-        const unitCost = next.mode === 'PACK' ? roundMoney(linePrice / packSize) : roundMoney(linePrice);
+        const unitCost = roundMoney(Math.max(0, Number(next.invoiceLinePrice) || 0));
         const newSell = Math.max(0, Number(next.newSellingPrice) || 0);
         const costChanged = Math.abs(unitCost - row.previousCostPrice) > 0.001;
         const sellChanged = Math.abs(newSell - row.originalSellingPrice) > 0.001;
@@ -396,50 +406,35 @@ export default function SuppliersView() {
     );
   };
 
-  const toggleRowMode = (rowKey, targetMode) => {
-    setFactureItems((prev) =>
-      prev.map((row) => {
-        if (row.rowKey !== rowKey || row.mode === targetMode) return row;
-        const packSize = Math.max(1, Number(row.unitsPerPack) || 6);
-        const currentPrice = Math.max(0, Number(row.invoiceLinePrice) || 0);
-        const convertedPrice =
-          targetMode === 'PACK'
-            ? roundMoney(currentPrice * packSize)
-            : roundMoney(currentPrice / packSize);
-        return {
-          ...row,
-          mode: targetMode,
-          unitsPerPack: packSize,
-          invoiceLinePrice: convertedPrice,
-        };
-      })
-    );
-  };
-
   const removeFactureRow = (rowKey) => {
     setFactureItems((prev) => prev.filter((r) => r.rowKey !== rowKey));
   };
 
-  // Live audit calculations (pure — no outer mutation inside .map)
+  // Live audit calculations (unit-only entry — pure, no outer mutation inside .map)
   const auditSummary = useMemo(() => {
     const computedRows = factureItems.map((row) => {
       const qty = Math.max(0, Number(row.quantity) || 0);
-      const packSize = row.mode === 'PACK' ? Math.max(1, Number(row.unitsPerPack) || 1) : 1;
-      const totalUnits = roundMoney(qty * packSize);
-      const linePrice = Math.max(0, Number(row.invoiceLinePrice) || 0);
-      const invoiceUnitCost = row.mode === 'PACK' ? roundMoney(linePrice / packSize) : roundMoney(linePrice);
-      const lineTotal = roundMoney(qty * linePrice);
+      const totalUnits = roundMoney(qty);
+      const invoiceUnitCost = roundMoney(Math.max(0, Number(row.invoiceLinePrice) || 0));
+      const lineTotal = roundMoney(totalUnits * invoiceUnitCost);
       const stockLineTotal = roundMoney(totalUnits * row.previousCostPrice);
       const unitDelta = roundMoney(invoiceUnitCost - row.previousCostPrice);
       const lineDelta = roundMoney(unitDelta * totalUnits);
       const sellPrice = Math.max(0, Number(row.newSellingPrice) || 0);
+      const cleanDisc = normalizeRemise(row.discountType, row.discountValue);
+      const effectiveSellPrice = getEffectiveSellingPrice({
+        sellingPrice: sellPrice,
+        discountType: cleanDisc.discountType,
+        discountValue: cleanDisc.discountValue,
+      });
+      const hasRemise = Boolean(cleanDisc.discountType && cleanDisc.discountValue > 0 && sellPrice > 0);
       const marginPct =
         invoiceUnitCost > 0
-          ? Math.round(((sellPrice - invoiceUnitCost) / invoiceUnitCost) * 100)
-          : sellPrice > 0
+          ? Math.round(((effectiveSellPrice - invoiceUnitCost) / invoiceUnitCost) * 100)
+          : effectiveSellPrice > 0
           ? 100
           : 0;
-      const isLoss = invoiceUnitCost > 0 && sellPrice <= invoiceUnitCost;
+      const isLoss = invoiceUnitCost > 0 && effectiveSellPrice <= invoiceUnitCost;
 
       const priceActuallyChanged =
         Math.abs(invoiceUnitCost - row.previousCostPrice) > 0.001 ||
@@ -458,13 +453,15 @@ export default function SuppliersView() {
         ...row,
         curStock,
         stockCase,
-        packSize,
         totalUnits,
         invoiceUnitCost,
         lineTotal,
         stockLineTotal,
         unitDelta,
         lineDelta,
+        effectiveSellPrice,
+        hasRemise,
+        cleanDisc,
         marginPct,
         isLoss,
         priceActuallyChanged,
@@ -519,6 +516,8 @@ export default function SuppliersView() {
       imagePath: row.imagePath || '',
       costPrice: row.previousCostPrice,
       sellingPrice: row.newSellingPrice,
+      discountType: row.cleanDisc?.discountType || null,
+      discountValue: row.cleanDisc?.discountValue || 0,
       stock: row.curStock,
       alertStock: row.alertStock ?? 5,
       isPinned: Boolean(row.isPinned),
@@ -550,6 +549,8 @@ export default function SuppliersView() {
                 previousCostPrice: roundMoney(Number(savedProd.costPrice ?? row.previousCostPrice)),
                 originalSellingPrice: roundMoney(Number(savedProd.sellingPrice ?? row.originalSellingPrice)),
                 newSellingPrice: roundMoney(Number(savedProd.sellingPrice ?? row.newSellingPrice)),
+                discountType: hasProductRemise(savedProd) ? savedProd.discountType : 'PERCENT',
+                discountValue: hasProductRemise(savedProd) ? String(savedProd.discountValue) : '',
               }
             : row
         )
@@ -587,7 +588,7 @@ export default function SuppliersView() {
             id: row.productId,
             name: row.productName,
             barcode: row.barcode,
-            sellingPrice: Number(row.newSellingPrice || row.originalSellingPrice || 0),
+            sellingPrice: Number(row.effectiveSellPrice ?? row.newSellingPrice ?? row.originalSellingPrice ?? 0),
           },
           copies: 1,
         },
@@ -662,12 +663,14 @@ export default function SuppliersView() {
           productId: r.productId,
           productName: r.productName,
           barcode: r.barcode,
-          mode: r.mode,
+          mode: 'UNIT',
           quantity: Number(r.quantity) || 1,
-          unitsPerPack: r.packSize,
+          unitsPerPack: 1,
           previousCostPrice: r.previousCostPrice,
           invoiceLinePrice: Number(r.invoiceLinePrice) || 0,
           newSellingPrice: Number(r.newSellingPrice) || 0,
+          discountType: r.cleanDisc?.discountType || null,
+          discountValue: r.cleanDisc?.discountValue || 0,
           applyPriceUpdate: Boolean(r.applyPriceUpdate),
           priceStrategy: r.priceStrategy === 'IMMEDIATE' ? 'IMMEDIATE' : 'FIFO',
         })),
@@ -885,6 +888,37 @@ export default function SuppliersView() {
     );
   }, [suppliers, searchTerm]);
 
+  const requestExitFactureMode = () => {
+    const hasUnsavedWork = factureItems.length > 0 || (paperTotal !== '' && Number(paperTotal) > 0);
+    if (!hasUnsavedWork) {
+      setEditingFactureId(null);
+      setFactureMode(false);
+      return;
+    }
+    setDialogConfig({
+      isOpen: true,
+      title: tr('الخروج دون حفظ الفاتورة؟', 'Quitter sans enregistrer cette facture ?', 'Leave without saving facture?'),
+      message:
+        factureItems.length > 0
+          ? tr(
+              `لديك ${factureItems.length} منتج(ات) في جدول الفاتورة لم يتم حفظها بعد. هل تريد حقاً الخروج وفقدان التعديلات؟`,
+              `Vous avez ${factureItems.length} article(s) saisi(s) dans cette facture. Quitter maintenant effacera tout le travail non enregistré.`,
+              `You have ${factureItems.length} item(s) in this facture. Leaving now will discard your unsaved changes.`
+            )
+          : tr(
+              'أدخلت بيانات لهذه الفاتورة ولم تحفظها بعد. هل تريد الخروج دون حفظ؟',
+              'Vous avez commencé à saisir cette facture. Voulez-vous vraiment quitter sans enregistrer ?',
+              'You started entering this facture. Leave without saving?'
+            ),
+      confirmText: tr('نعم، خروج دون حفظ', 'Quitter sans enregistrer', 'Discard & Leave'),
+      type: 'DANGER',
+      onConfirm: () => {
+        setEditingFactureId(null);
+        setFactureMode(false);
+      },
+    });
+  };
+
   // --- FULL-WIDTH FACTURE VERIFICATION & PRICE AUDIT WORKSPACE ---
   if (factureMode) {
     return (
@@ -894,10 +928,7 @@ export default function SuppliersView() {
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={() => {
-                setEditingFactureId(null);
-                setFactureMode(false);
-              }}
+              onClick={requestExitFactureMode}
               className="p-2 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 hover:border-brand-500 text-slate-600 dark:text-slate-300 transition-colors"
             >
               <ArrowLeft className="w-5 h-5" />
@@ -1208,10 +1239,9 @@ export default function SuppliersView() {
               <thead className="bg-slate-50 dark:bg-slate-900/70 sticky top-0 border-b border-slate-200 dark:border-slate-700 z-10 text-[11px] uppercase tracking-wider text-slate-500 font-black">
                 <tr>
                   <th className="p-3 text-start">{tr('المنتج', 'Article', 'Product')}</th>
-                  <th className="p-3 text-center">{tr('الوحدة / الكرتون', 'Unité / Colis', 'Unit / Box')}</th>
-                  <th className="p-3 text-center">{tr('الكمية', 'Qté', 'Qty')}</th>
+                  <th className="p-3 text-center">{tr('الكمية (وحدة)', 'Qté (Unités)', 'Qty (Units)')}</th>
                   <th className="p-3 text-end">{tr('س. الشراء (المخزون)', 'P. Achat Stock', 'Stock Cost')}</th>
-                  <th className="p-3 text-center">{tr('س. الفاتورة', 'P. Facture', 'Facture Price')}</th>
+                  <th className="p-3 text-center">{tr('س. الفاتورة (للوحدة)', 'P. Facture (Unité)', 'Facture Unit Price')}</th>
                   <th className="p-3 text-center">{tr('الفرق', 'Écart', 'Variance')}</th>
                   <th className="p-3 text-center">{tr('سعر البيع / الهامش', 'P. Vente / Marge', 'Sell / Margin')}</th>
                   <th className="p-3 text-end">{tr('المجموع', 'Total Ligne', 'Line Total')}</th>
@@ -1248,55 +1278,7 @@ export default function SuppliersView() {
                       </div>
                     </td>
 
-                    {/* Unit vs Pack / Carton Mode */}
-                    <td className="p-2.5 text-center">
-                      <div className="inline-flex flex-col items-center gap-1">
-                        <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-900 p-0.5 border border-slate-200 dark:border-slate-700">
-                          <button
-                            type="button"
-                            onClick={() => toggleRowMode(row.rowKey, 'UNIT')}
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-black transition-colors ${
-                              row.mode === 'UNIT'
-                                ? 'bg-brand-500 text-white'
-                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-white'
-                            }`}
-                          >
-                            {tr('وحدة', 'Unité', 'Unit')}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => toggleRowMode(row.rowKey, 'PACK')}
-                            className={`px-2 py-0.5 rounded-md text-[10px] font-black flex items-center gap-0.5 transition-colors ${
-                              row.mode === 'PACK'
-                                ? 'bg-blue-600 text-white'
-                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-white'
-                            }`}
-                          >
-                            <Box className="w-2.5 h-2.5" />
-                            {tr('كرتون', 'Colis', 'Box')}
-                          </button>
-                        </div>
-                        {row.mode === 'PACK' && (
-                          <div className="flex items-center gap-1 text-[10px] font-mono font-bold text-blue-600 dark:text-blue-400">
-                            <span>×</span>
-                            <input
-                              data-scanner-guard="true"
-                              type="number"
-                              min="1"
-                              value={row.unitsPerPack}
-                              onKeyDown={handleRowInputKeyDown}
-                              onChange={(e) =>
-                                updateFactureRow(row.rowKey, { unitsPerPack: Math.max(1, parseFloat(e.target.value) || 1) })
-                              }
-                              className="w-12 text-center py-0.5 rounded-md bg-blue-50 dark:bg-blue-500/15 border border-blue-300 dark:border-blue-500/30 font-black outline-none"
-                            />
-                            <span>= {row.totalUnits}u</span>
-                          </div>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* Quantity */}
+                    {/* Quantity (Unit-Only Entry) */}
                     <td className="p-2.5 text-center">
                       <input
                         data-scanner-guard="true"
@@ -1307,7 +1289,7 @@ export default function SuppliersView() {
                         onFocus={(e) => e.target.select()}
                         onKeyDown={handleRowInputKeyDown}
                         onChange={(e) => updateFactureRow(row.rowKey, { quantity: e.target.value })}
-                        className="w-16 text-center py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-black outline-none focus:border-brand-500"
+                        className="w-20 text-center py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono font-black outline-none focus:border-brand-500"
                       />
                     </td>
 
@@ -1317,13 +1299,11 @@ export default function SuppliersView() {
                         {row.previousCostPrice} {currency}
                       </span>
                       <span className="block text-[10px] text-slate-400">
-                        {row.mode === 'PACK'
-                          ? `(${roundMoney(row.previousCostPrice * row.packSize)} / ${tr('كرتون', 'colis', 'box')})`
-                          : `/ ${tr('وحدة', 'unité', 'unit')}`}
+                        / {tr('وحدة', 'unité', 'unit')}
                       </span>
                     </td>
 
-                    {/* Invoice Price Input */}
+                    {/* Invoice Price Input (Unit) */}
                     <td className="p-2.5 text-center">
                       <div className="inline-flex flex-col items-center">
                         <input
@@ -1343,11 +1323,6 @@ export default function SuppliersView() {
                               : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 focus:border-brand-500'
                           }`}
                         />
-                        {row.mode === 'PACK' && (
-                          <span className="text-[10px] font-mono font-bold text-slate-500 mt-0.5">
-                            = {row.invoiceUnitCost} {currency}/u
-                          </span>
-                        )}
                       </div>
                     </td>
 
@@ -1424,6 +1399,64 @@ export default function SuppliersView() {
                             ))}
                           </div>
                         )}
+                        <div className="mt-1 flex flex-col items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => updateFactureRow(row.rowKey, { showRemise: !row.showRemise })}
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-black flex items-center gap-1 border transition-colors ${
+                              row.hasRemise
+                                ? 'bg-amber-500 text-white border-amber-500'
+                                : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-600 text-slate-500 dark:text-slate-300 hover:border-amber-400 hover:text-amber-600'
+                            }`}
+                          >
+                            <Percent className="w-2.5 h-2.5" />
+                            {row.hasRemise
+                              ? `${formatRemiseBadge({ sellingPrice: row.newSellingPrice, ...row.cleanDisc }, currency)} → ${row.effectiveSellPrice}`
+                              : tr('تخفيض', 'Remise', 'Promo')}
+                          </button>
+                          {row.showRemise && (
+                            <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/40">
+                              <div className="inline-flex rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-0.5 text-[9px] font-black">
+                                <button
+                                  type="button"
+                                  onClick={() => updateFactureRow(row.rowKey, { discountType: 'PERCENT' })}
+                                  className={`px-1 py-0.5 rounded ${row.discountType === 'PERCENT' ? 'bg-amber-500 text-white' : 'text-slate-500'}`}
+                                >
+                                  %
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => updateFactureRow(row.rowKey, { discountType: 'AMOUNT' })}
+                                  className={`px-1 py-0.5 rounded ${row.discountType === 'AMOUNT' ? 'bg-amber-500 text-white' : 'text-slate-500'}`}
+                                >
+                                  {currency}
+                                </button>
+                              </div>
+                              <input
+                                data-scanner-guard="true"
+                                type="number"
+                                step="any"
+                                min="0"
+                                max={row.discountType === 'PERCENT' ? '100' : undefined}
+                                placeholder="0"
+                                value={row.discountValue}
+                                onFocus={(e) => e.target.select()}
+                                onKeyDown={handleRowInputKeyDown}
+                                onChange={(e) => updateFactureRow(row.rowKey, { discountValue: e.target.value })}
+                                className="w-12 text-center py-0.5 rounded-md bg-white dark:bg-slate-900 border border-amber-300 font-mono font-black text-[11px] outline-none"
+                              />
+                              {Number(row.discountValue) > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => updateFactureRow(row.rowKey, { discountValue: '', showRemise: false })}
+                                  className="p-0.5 text-red-500 hover:bg-red-100 rounded"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </td>
 
@@ -1528,7 +1561,7 @@ export default function SuppliersView() {
 
                 {auditSummary.computedRows.length === 0 && (
                   <tr>
-                    <td colSpan={10} className="p-12 text-center text-slate-400">
+                    <td colSpan={9} className="p-12 text-center text-slate-400">
                       <Barcode className="w-12 h-12 mx-auto mb-2 opacity-30" />
                       <p className="font-bold text-sm">
                         {tr(
@@ -1638,10 +1671,7 @@ export default function SuppliersView() {
                 )}
                 <button
                   type="button"
-                  onClick={() => {
-                    setEditingFactureId(null);
-                    setFactureMode(false);
-                  }}
+                  onClick={requestExitFactureMode}
                   className="px-4 py-3 rounded-xl font-bold bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-sm"
                 >
                   {t('cancel')}
@@ -1732,6 +1762,7 @@ export default function SuppliersView() {
           onConfirm={dialogConfig.onConfirm}
           title={dialogConfig.title}
           message={dialogConfig.message}
+          confirmText={dialogConfig.confirmText}
           type={dialogConfig.type}
         />
       </div>
@@ -2076,7 +2107,7 @@ export default function SuppliersView() {
                 <thead className="bg-slate-50 dark:bg-slate-900/70 text-[10px] uppercase text-slate-500 font-black border-b border-slate-200 dark:border-slate-700">
                   <tr>
                     <th className="p-3 text-start">{tr('المنتج', 'Article', 'Product')}</th>
-                    <th className="p-3 text-center">{tr('الكمية', 'Qté / Colis', 'Qty')}</th>
+                    <th className="p-3 text-center">{tr('الكمية', 'Qté', 'Qty')}</th>
                     <th className="p-3 text-end">{tr('س. السابق', 'Ancien Coût', 'Old Cost')}</th>
                     <th className="p-3 text-end">{tr('س. الفاتورة', 'Coût Facture', 'Facture Cost')}</th>
                     <th className="p-3 text-center">{tr('الفارق', 'Écart', 'Variance')}</th>
@@ -2109,9 +2140,7 @@ export default function SuppliersView() {
                         </p>
                       </td>
                       <td className="p-3 text-center font-mono font-bold">
-                        {item.mode === 'PACK'
-                          ? `${item.quantity} × ${item.unitsPerPack} (${item.totalUnits}u)`
-                          : `${item.quantity} u`}
+                        {item.totalUnits || item.quantity} u
                       </td>
                       <td className="p-3 text-end font-mono text-slate-500">
                         {item.previousCostPrice} {currency}

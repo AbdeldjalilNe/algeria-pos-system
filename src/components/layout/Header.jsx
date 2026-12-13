@@ -1,7 +1,8 @@
-import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle, Keyboard, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { Moon, Sun, Languages, Bell, AlertTriangle, XCircle, Keyboard, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Volume2, VolumeX } from 'lucide-react';
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAppContext } from '../../context/AppProvider';
+import { isSoundMuted, setSoundMuted, playBeep } from '../../utils/sound';
 
 const LANG_OPTIONS = [
   { code: 'ar', label: 'AR' },
@@ -14,7 +15,17 @@ export default function Header({ onOpenShortcuts }) {
   const { lang, setLang, theme, toggleTheme, storeSettings, t, tr, sidebarCollapsed, toggleSidebar } = useAppContext();
   const [alertState, setAlertState] = useState({ totalCount: 0, outOfStock: [], lowStock: [] });
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [muted, setMuted] = useState(() => isSoundMuted());
   const dropdownRef = useRef(null);
+
+  const handleToggleSound = () => {
+    const nextMuted = !muted;
+    setSoundMuted(nextMuted);
+    setMuted(nextMuted);
+    if (!nextMuted) {
+      playBeep('ok');
+    }
+  };
 
   const fetchLowStock = async () => {
     if (window.electronAPI?.getLowStockAlerts) {
@@ -88,6 +99,24 @@ export default function Header({ onOpenShortcuts }) {
       </div>
 
       <div className="flex items-center gap-3">
+        <button
+          type="button"
+          onClick={handleToggleSound}
+          title={
+            muted
+              ? tr('تشغيل أصوات المسح والكاسة', 'Activer les sons de scan', 'Unmute scan sounds')
+              : tr('كتم أصوات المسح والكاسة', 'Couper les sons de scan', 'Mute scan sounds')
+          }
+          aria-label={muted ? 'Unmute sounds' : 'Mute sounds'}
+          className={`p-2 rounded-xl border transition-colors ${
+            muted
+              ? 'text-red-500 bg-red-50 dark:bg-red-500/10 border-red-200 dark:border-red-500/30 hover:bg-red-100'
+              : 'text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-brand-500 hover:text-brand-600 dark:hover:text-brand-400'
+          }`}
+        >
+          {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+        </button>
+
         <button
           type="button"
           onClick={() => (onOpenShortcuts ? onOpenShortcuts() : window.dispatchEvent(new CustomEvent('open-shortcuts-help')))}

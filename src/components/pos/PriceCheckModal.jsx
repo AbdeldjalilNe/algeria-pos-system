@@ -1,17 +1,18 @@
 import { useState, useEffect, useRef } from 'react';
-import { ScanLine, Printer, Edit, ShoppingCart, Layers, AlertTriangle } from 'lucide-react';
+import { ScanLine, Printer, Edit, ShoppingCart, Layers, AlertTriangle, Plus } from 'lucide-react';
 import { useAppContext } from '../../context/AppProvider';
 import Modal from '../ui/Modal';
 import ProductThumb from '../ui/ProductThumb';
 import { normalizeScannedBarcode, normalizeLiveBarcodeInput } from '../../utils/barcode';
 import { playBeep } from '../../utils/sound';
+import { hasProductRemise, getEffectiveSellingPrice, formatRemiseBadge } from '../../utils/pricing';
 
 /**
  * Dedicated Price Check ("Bchhal hada?") modal (F11):
  * Scans any barcode to display big Name, Photo, Selling Price, Stock & FIFO batches
  * WITHOUT adding anything to or disturbing the active customer's cart.
  */
-export default function PriceCheckModal({ isOpen, onClose, onAddToCart, onEditProduct, isAdmin }) {
+export default function PriceCheckModal({ isOpen, onClose, onAddToCart, onEditProduct, onCreateProduct, isAdmin }) {
   const { tr, currency } = useAppContext();
   const [query, setQuery] = useState('');
   const [product, setProduct] = useState(null);
@@ -59,7 +60,10 @@ export default function PriceCheckModal({ isOpen, onClose, onAddToCart, onEditPr
     if (!product?.barcode) return;
     window.dispatchEvent(
       new CustomEvent('trigger-barcode-print', {
-        detail: { data: product, copies: 1 },
+        detail: {
+          data: { ...product, sellingPrice: getEffectiveSellingPrice(product) },
+          copies: 1,
+        },
       })
     );
   };
@@ -107,11 +111,27 @@ export default function PriceCheckModal({ isOpen, onClose, onAddToCart, onEditPr
         )}
 
         {!loading && notFoundCode && (
-          <div className="p-4 rounded-2xl bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-300 text-sm font-bold flex items-center gap-2.5">
-            <AlertTriangle className="w-5 h-5 shrink-0" />
-            <span>
-              {tr(`الباركود "${notFoundCode}" غير موجود في قاعدة البيانات`, `Code-barres "${notFoundCode}" introuvable`, `Barcode "${notFoundCode}" not found`)}
-            </span>
+          <div className="p-4 rounded-2xl bg-red-50 dark:bg-red-500/15 border border-red-200 dark:border-red-500/30 text-red-700 dark:text-red-300 text-sm font-bold flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <span>
+                {tr(`الباركود "${notFoundCode}" غير موجود في قاعدة البيانات`, `Code-barres "${notFoundCode}" introuvable`, `Barcode "${notFoundCode}" not found`)}
+              </span>
+            </div>
+            {isAdmin && onCreateProduct && (
+              <button
+                type="button"
+                onClick={() => {
+                  const code = notFoundCode;
+                  onClose();
+                  onCreateProduct(code);
+                }}
+                className="px-3.5 py-2 rounded-xl bg-brand-500 hover:bg-brand-600 text-white text-xs font-black flex items-center gap-1.5 shadow-sm shrink-0 transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                {tr('إنشاء هذا المنتج', 'Créer cet article', 'Create Product')}
+              </button>
+            )}
           </div>
         )}
 
@@ -122,9 +142,25 @@ export default function PriceCheckModal({ isOpen, onClose, onAddToCart, onEditPr
               <div className="min-w-0 flex-1">
                 <p className="text-lg font-black text-slate-800 dark:text-white leading-snug">{product.name}</p>
                 <p className="text-xs font-mono text-slate-400 mt-0.5">{product.barcode || '---'}</p>
-                <div className="mt-2 flex items-baseline gap-2">
-                  <span className="text-3xl font-black font-mono text-brand-600 dark:text-brand-400">
-                    {Number(product.sellingPrice || 0).toLocaleString()}
+                <div className="mt-2 flex flex-wrap items-baseline gap-2">
+                  {hasProductRemise(product) && (
+                    <>
+                      <span className="text-base font-bold font-mono line-through text-slate-400">
+                        {Number(product.sellingPrice || 0).toLocaleString()} {currency}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-lg bg-amber-500 text-white text-xs font-black font-mono">
+                        {formatRemiseBadge(product, currency)}
+                      </span>
+                    </>
+                  )}
+                  <span
+                    className={`text-3xl font-black font-mono ${
+                      hasProductRemise(product)
+                        ? 'text-amber-600 dark:text-amber-400'
+                        : 'text-brand-600 dark:text-brand-400'
+                    }`}
+                  >
+                    {getEffectiveSellingPrice(product).toLocaleString()}
                   </span>
                   <span className="text-sm font-bold text-slate-400">{currency}</span>
                 </div>

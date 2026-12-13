@@ -26,6 +26,8 @@ model Product {
   imagePath     String?
   costPrice     Float          @default(0)
   sellingPrice  Float          @default(0)
+  discountType  String?
+  discountValue Float          @default(0)
   stock         Float          @default(0)
   alertStock    Float          @default(5)
   isPinned      Boolean        @default(false)
@@ -42,6 +44,7 @@ model Product {
   @@index([description])
   @@index([sellingPrice])
   @@index([isPinned])
+  @@index([discountValue])
 }
 
 model Customer {

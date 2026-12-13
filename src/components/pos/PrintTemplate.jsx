@@ -99,13 +99,21 @@ export default function PrintTemplate() {
       handlePrintEvent({ detail: { data: { ...data, _receiptKind: 'ZAKAT_SUMMARY' }, notifyOnSuccess: true } });
     };
 
+    const handleZReportPrintEvent = (e) => {
+      const data = e.detail?.data || null;
+      if (!data) return;
+      handlePrintEvent({ detail: { data: { ...data, _receiptKind: 'Z_REPORT' }, notifyOnSuccess: true } });
+    };
+
     window.addEventListener('trigger-print', handlePrintEvent);
     window.addEventListener('trigger-credit-receipt', handleCreditPrintEvent);
     window.addEventListener('trigger-zakat-receipt', handleZakatPrintEvent);
+    window.addEventListener('trigger-z-report', handleZReportPrintEvent);
     return () => {
       window.removeEventListener('trigger-print', handlePrintEvent);
       window.removeEventListener('trigger-credit-receipt', handleCreditPrintEvent);
       window.removeEventListener('trigger-zakat-receipt', handleZakatPrintEvent);
+      window.removeEventListener('trigger-z-report', handleZReportPrintEvent);
     };
   }, []);
 
@@ -126,6 +134,7 @@ export default function PrintTemplate() {
     changeAmount = null,
     creditStatement = null,
     zakatSummary = null,
+    zReport = null,
   } = printData || {};
   const isSplitCredit =
     paymentType === 'CREDIT' &&
@@ -178,8 +187,106 @@ export default function PrintTemplate() {
             </div>
           </div>
 
-          {/* Zakat Annual Summary Slip Mode (MARW Algeria 85g / 2.5%) */}
-          {_receiptKind === 'ZAKAT_SUMMARY' && zakatSummary ? (
+          {/* End-of-Day Z-Report ("Clôture de Caisse") Thermal Summary */}
+          {_receiptKind === 'Z_REPORT' && zReport ? (
+            <div className="space-y-1.5 mb-3 text-[11px]">
+              <div className="text-center font-bold border-b border-dashed border-black pb-2">
+                <div className="text-xs">
+                  {tr('إغلاق الصندوق اليومي (Z-REPORT)', 'CLÔTURE DE CAISSE (Z-REPORT)', 'END-OF-DAY Z-REPORT')}
+                </div>
+                <div className="text-[10px] font-normal mt-0.5">
+                  {zReport.dateKey}
+                  {zReport.printedBy ? ` · ${zReport.printedBy}` : ''}
+                </div>
+              </div>
+
+              <div className="space-y-1 border-b border-dashed border-black pb-2">
+                <div className="flex justify-between gap-2">
+                  <span>{tr('عدد التذاكر:', 'Nb tickets :', 'Tickets:')}</span>
+                  <span className="font-bold">
+                    {zReport.ticketsCount} ({zReport.cashTicketsCount} {tr('نقد', 'Esp.', 'Cash')} / {zReport.creditTicketsCount}{' '}
+                    {tr('كريدي', 'Créd.', 'Cred.')})
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('عدد السلع المباعة:', 'Articles vendus :', 'Items sold:')}</span>
+                  <span className="font-bold">{Number(zReport.itemsSoldCount || 0).toLocaleString()}</span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('إجمالي المبيعات (الخام):', 'Chiffre brut :', 'Gross Sales:')}</span>
+                  <span className="font-bold">
+                    {Number(zReport.totalSalesGross || 0).toLocaleString()} {currency}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1 border-b border-dashed border-black pb-2">
+                <div className="flex justify-between gap-2">
+                  <span>{tr('المبيعات نقداً:', 'Espèces encaissées :', 'Cash from Sales:')}</span>
+                  <span className="font-bold">
+                    {Number(zReport.cashFromSales || 0).toLocaleString()} {currency}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>
+                    {tr('تسديدات الكريدي:', 'Versements clients :', 'Credit Collected:')}
+                    {Number(zReport.creditPaymentsCount || 0) > 0 ? ` (${zReport.creditPaymentsCount})` : ''}
+                  </span>
+                  <span className="font-bold">
+                    +{Number(zReport.creditPaymentsCollected || 0).toLocaleString()} {currency}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>{tr('مبيعات بالكريدي (اليوم):', 'Ventes Crédit (jour) :', 'Credit Sales (today):')}</span>
+                  <span className="font-bold">
+                    {Number(zReport.creditSalesUnpaid || 0).toLocaleString()} {currency}
+                  </span>
+                </div>
+                {Number(zReport.totalCashOut || 0) > 0 && (
+                  <>
+                    {Number(zReport.supplierCashOut || 0) > 0 && (
+                      <div className="flex justify-between gap-2 text-[10px]">
+                        <span>{tr('مدفوع للموردين:', 'Payé fournisseurs :', 'Paid Suppliers:')}</span>
+                        <span>-{Number(zReport.supplierCashOut).toLocaleString()} {currency}</span>
+                      </div>
+                    )}
+                    {Number(zReport.expensesCashOut || 0) > 0 && (
+                      <div className="flex justify-between gap-2 text-[10px]">
+                        <span>{tr('مصاريف اليوم:', 'Dépenses jour :', 'Expenses:')}</span>
+                        <span>-{Number(zReport.expensesCashOut).toLocaleString()} {currency}</span>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div className="space-y-1.5 border-b border-black pb-2">
+                <div className="flex justify-between items-baseline gap-2 font-bold text-sm">
+                  <span>{tr('الصافي المتوقع في الصندوق:', 'NET ATTENDU EN CAISSE :', 'EXPECTED IN DRAWER:')}</span>
+                  <span>
+                    {Number(zReport.expectedNetDrawer || 0).toLocaleString()} {currency}
+                  </span>
+                </div>
+                {Number(zReport.totalCashOut || 0) > 0 && (
+                  <div className="flex justify-between gap-2 text-[10px]">
+                    <span>{tr('(مجموع الداخل قبل المصاريف):', '(Total encaissé avant sorties) :', '(Gross Cash In):')}</span>
+                    <span>
+                      {Number(zReport.totalCashIn || 0).toLocaleString()} {currency}
+                    </span>
+                  </div>
+                )}
+              </div>
+
+              {zReport.showProfit && (
+                <div className="flex justify-between items-baseline gap-2 font-bold text-xs pt-1">
+                  <span>{tr('صافي الربح المحقق اليوم:', 'BÉNÉFICE DU JOUR :', 'TODAY PROFIT:')}</span>
+                  <span>
+                    {Number(zReport.dailyProfit || 0).toLocaleString()} {currency}
+                  </span>
+                </div>
+              )}
+            </div>
+          ) : _receiptKind === 'ZAKAT_SUMMARY' && zakatSummary ? (
             <div className="space-y-1.5 mb-3 text-[11px]">
               <div className="text-center font-bold border-b border-dashed border-black pb-2">
                 <div>{tr('ملخص زكاة عروض التجارة', 'BILAN ZAKAT AL-MAL', 'BUSINESS ZAKAT SUMMARY')}</div>

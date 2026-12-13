@@ -58,6 +58,7 @@ export default function SettingsView() {
 
   // UI State
   const [showSuccess, setShowSuccess] = useState(false);
+  const [settingsError, setSettingsError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [users, setUsers] = useState([]);
   const [newPassword, setNewPassword] = useState('');
@@ -67,6 +68,7 @@ export default function SettingsView() {
   const [staffUser, setStaffUser] = useState('');
   const [staffPass, setStaffPass] = useState('');
   const [staffRole, setStaffRole] = useState('CASHIER');
+  const [staffError, setStaffError] = useState('');
 
   // Offline License Activation State (Bottom Card)
   const [licenseKeyInput, setLicenseKeyInput] = useState('');
@@ -142,6 +144,7 @@ export default function SettingsView() {
     if (e) e.preventDefault();
     if (window.electronAPI) {
       setIsSaving(true);
+      setSettingsError('');
       try {
         const tvaValue = parseFloat(tva);
         await window.electronAPI.updateStoreSettings({
@@ -162,11 +165,11 @@ export default function SettingsView() {
         setShowSuccess(true);
       } catch (err) {
         console.error('Save Settings Error:', err);
-        alert(
+        setSettingsError(
           tr(
-            'فشل حفظ الإعدادات: ' + err.message,
-            'Échec de l’enregistrement : ' + err.message,
-            'Failed to save settings: ' + err.message
+            'فشل حفظ الإعدادات: ' + (err?.message || ''),
+            'Échec de l’enregistrement : ' + (err?.message || ''),
+            'Failed to save settings: ' + (err?.message || '')
           )
         );
       } finally {
@@ -516,7 +519,12 @@ export default function SettingsView() {
             </div>
           </div>
 
-          <div className="pt-4">
+          <div className="pt-4 space-y-3">
+            {settingsError && (
+              <div className="p-3 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-400 text-xs font-bold">
+                {settingsError}
+              </div>
+            )}
             <button
               type="submit"
               disabled={isSaving}
@@ -594,6 +602,7 @@ export default function SettingsView() {
             <form
               onSubmit={async (e) => {
                 e.preventDefault();
+                setStaffError('');
                 if (staffUser && staffPass && window.electronAPI) {
                   try {
                     await window.electronAPI.createUser({ username: staffUser, password: staffPass, role: staffRole });
@@ -601,22 +610,31 @@ export default function SettingsView() {
                     setStaffPass('');
                     fetchUsers();
                   } catch (err) {
-                    alert(err.message);
+                    setStaffError(
+                      err?.message ||
+                        tr('تعذر إنشاء الحساب', 'Impossible de créer le compte', 'Failed to create account')
+                    );
                   }
                 }
               }}
-              className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8 bg-slate-50 dark:bg-slate-900/50 p-4 rounded-xl border border-slate-200 dark:border-slate-700"
+              className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-4 bg-slate-50 dark:bg-slate-900/50 p-4 rounded-xl border border-slate-200 dark:border-slate-700"
             >
               <input
                 value={staffUser}
-                onChange={(e) => setStaffUser(e.target.value)}
+                onChange={(e) => {
+                  setStaffUser(e.target.value);
+                  if (staffError) setStaffError('');
+                }}
                 placeholder={t('username')}
                 required
                 className="bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-3 py-2 text-sm"
               />
               <input
                 value={staffPass}
-                onChange={(e) => setStaffPass(e.target.value)}
+                onChange={(e) => {
+                  setStaffPass(e.target.value);
+                  if (staffError) setStaffError('');
+                }}
                 placeholder={t('password')}
                 type="password"
                 required
@@ -636,6 +654,12 @@ export default function SettingsView() {
                 </button>
               </div>
             </form>
+
+            {staffError && (
+              <div className="mb-4 p-3 rounded-xl bg-red-50 dark:bg-red-500/10 border border-red-200 dark:border-red-500/30 text-red-600 dark:text-red-400 text-xs font-bold">
+                {staffError}
+              </div>
+            )}
 
             <div className="space-y-3">
               {users.map((u) => (

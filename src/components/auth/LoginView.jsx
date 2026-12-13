@@ -94,6 +94,8 @@ export default function LoginView() {
                   <input
                     type="text"
                     required
+                    autoFocus
+                    autoComplete="username"
                     value={username}
                     onChange={(e) => setUsername(e.target.value)}
                     className="w-full bg-slate-100 dark:bg-slate-800 border-none rounded-2xl py-4 ps-12 pe-4 outline-none focus:ring-2 focus:ring-brand-500 transition-all text-slate-800 dark:text-white font-bold"

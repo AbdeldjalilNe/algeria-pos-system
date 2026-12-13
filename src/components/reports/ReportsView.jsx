@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { BarChart3, TrendingUp, DollarSign, Activity, Download } from 'lucide-react';
+import { BarChart3, TrendingUp, DollarSign, Activity, Download, Printer } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { useAppContext } from '../../context/AppProvider';
 import ProductThumb from '../ui/ProductThumb';
@@ -25,11 +25,12 @@ const DAY_NAMES = {
 };
 
 export default function ReportsView() {
-  const { lang, theme, t, tr, currency } = useAppContext();
+  const { lang, theme, t, tr, currency, user } = useAppContext();
   const [stats, setStats] = useState({ totalRevenue: 0, totalProfit: 0, totalUnpaidCredit: 0 });
   const [rawWeekly, setRawWeekly] = useState([]);
   const [extendedStats, setExtendedStats] = useState({ topProducts: [], paymentMethods: [] });
   const [loading, setLoading] = useState(true);
+  const [printingZ, setPrintingZ] = useState(false);
 
   const fetchData = async () => {
     if (window.electronAPI) {
@@ -78,6 +79,38 @@ export default function ReportsView() {
   const gridColor = theme === 'dark' ? '#334155' : '#e2e8f0';
   const textColor = theme === 'dark' ? '#94a3b8' : '#64748b';
 
+  const handlePrintZReport = async () => {
+    if (!window.electronAPI?.getDailyZReport || printingZ) return;
+    setPrintingZ(true);
+    try {
+      const report = await window.electronAPI.getDailyZReport({
+        logAudit: true,
+        userId: user?.id || null,
+      });
+      if (report) {
+        window.dispatchEvent(
+          new CustomEvent('trigger-z-report', {
+            detail: {
+              data: {
+                id: `Z-${report.dateKey}`,
+                createdAt: report.generatedAt,
+                zReport: {
+                  ...report,
+                  printedBy: user?.username || '',
+                  showProfit: user?.role === 'ADMIN',
+                },
+              },
+            },
+          })
+        );
+      }
+    } catch (err) {
+      console.error('Z-Report print failed:', err);
+    } finally {
+      setPrintingZ(false);
+    }
+  };
+
   const exportToExcel = () => {
     try {
       const ws = XLSX.utils.json_to_sheet(weeklyStats);
@@ -101,7 +134,16 @@ export default function ReportsView() {
             {tr('إحصائيات اليوم والأرباح والتوجهات', 'Chiffre du jour, bénéfices et tendances', 'Daily stats, profits, and revenue trends')}
           </p>
         </div>
-        <div className="flex gap-3">
+        <div className="flex flex-wrap gap-2.5">
+          <button
+            type="button"
+            disabled={printingZ}
+            onClick={handlePrintZReport}
+            className="flex items-center gap-2 text-sm font-black text-white bg-brand-500 hover:bg-brand-600 disabled:opacity-50 px-4 py-2 rounded-xl transition-colors shadow-md active:scale-95"
+          >
+            <Printer className="w-4 h-4" />
+            {tr('طباعة إغلاق اليوم (Z)', 'Clôture du jour (Z)', 'Print Daily Z-Report')}
+          </button>
           <button
             onClick={exportToExcel}
             className="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-200 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 px-4 py-2 rounded-xl hover:bg-slate-50 transition-colors shadow-sm"

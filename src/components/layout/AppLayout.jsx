@@ -28,6 +28,8 @@ export default function AppLayout() {
           Digit4: isAdmin ? '/suppliers' : null,
           Digit5: '/sales',
           Digit6: '/barcodes',
+          Digit7: isAdmin ? '/reports' : null,
+          Digit8: isAdmin ? '/zakat' : null,
         };
         const target = routeMap[e.code];
         if (target) {
